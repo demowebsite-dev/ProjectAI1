@@ -81,8 +81,19 @@
 
       <section class="drawer-section">
         <div class="section-head">
+          <span>Accounts (agy)</span>
+          <button id="addProfileBtn" class="btn-xs">+ Account</button>
+        </div>
+        <div id="profilesList" class="drawer-list"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="section-head">
           <span>Sessions</span>
-          <button id="newSessionBtn" class="btn-xs">+ New</button>
+          <div style="display:flex;gap:4px;">
+            <button id="openChatsFromDrawerBtn" class="btn-xs">All</button>
+            <button id="newSessionBtn" class="btn-xs">+ New</button>
+          </div>
         </div>
         <div id="sessionsList" class="drawer-list"></div>
       </section>
@@ -106,11 +117,20 @@
       <section id="tab-chat" class="tab-panel active">
         <div class="chat-toolbar">
           <div class="chat-session-meta">
-            <span id="activeSessionTitle" class="session-title">Main Workspace</span>
+            <button type="button" id="openChatsBtn" class="chat-switch-btn" title="Switch, search, or import chats">
+              <span id="activeRunDot" class="status-dot running hidden"></span>
+              <span id="activeSessionTitle" class="session-title">Main Workspace</span>
+              <span class="caret">▾</span>
+            </button>
+            <button type="button" id="quickNewChatBtn" class="btn-xs" title="New chat">+</button>
+            <span id="runningChatsBadge" class="badge running-badge hidden" title="Background chats running">0</span>
             <span id="convBadge" class="badge hidden" title="Multi-turn conversation linked">Linked</span>
             <button id="resetConvBtn" class="btn-xs hidden" title="Start fresh context">Reset</button>
           </div>
           <div class="chat-controls">
+            <select id="profileSelect" class="select-sm profile-select" aria-label="Account profile" title="Active agy account profile">
+              <option value="default">Default</option>
+            </select>
             <select id="modelSelect" class="select-sm" aria-label="Model">
               <option value="default">Default</option>
               <option value="gemini-helium">Helium</option>
@@ -221,7 +241,10 @@
       <!-- TERMINAL TAB -->
       <section id="tab-terminal" class="tab-panel">
         <div class="term-toolbar">
-          <span id="termStatus" class="term-status">Disconnected</span>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <span id="termStatus" class="term-status">Disconnected</span>
+            <span id="termProfilePill" class="badge profile-pill">Default</span>
+          </div>
           <div class="term-actions">
             <button id="termLoginBtn" class="btn-primary btn-sm">agy Login</button>
             <button id="termReconnectBtn" class="btn-subtle btn-sm">Reconnect</button>
@@ -421,6 +444,30 @@
             <button type="submit" class="btn-primary full">Start Trim Job</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <!-- Chats Switcher & CLI Import Modal -->
+    <div id="chatsModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h2>Chats</h2>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" id="modalNewChatBtn" class="btn-primary btn-sm">+ New Chat</button>
+            <button type="button" id="closeChatsModalBtn" class="icon-btn">&times;</button>
+          </div>
+        </div>
+        <input id="chatSearchInput" type="search" class="search-field" placeholder="Search chats..." autocomplete="off" />
+        <div id="chatsModalList" class="chats-modal-list"></div>
+        <div class="cli-import-section">
+          <div class="section-head" style="margin-bottom:6px;">
+            <span>Import from agy CLI (<span id="cliProfileLabel">Default</span>)</span>
+            <button type="button" id="loadCliConvsBtn" class="btn-xs accent">Load CLI History</button>
+          </div>
+          <div id="cliConvsList" class="cli-convs-list">
+            <small class="helper-text">Tap Load CLI History to browse old terminal conversations (read-only).</small>
+          </div>
+        </div>
       </div>
     </div>
 

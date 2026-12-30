@@ -72,6 +72,10 @@
     fitAddon: null,
     termRawTail: '',
     streamAbort: null,
+    activeRuns: new Map(), // sessionId -> { runId, lastEventId, abortCtrl, liveMsg, reconnecting, retryTimer, stoppedByUser }
+    profiles: [],
+    activeProfileId: 'default',
+    cliConvs: [],
     hubUrl: '',
     recognizing: false,
     recognition: null,
@@ -99,7 +103,9 @@
   };
 
   const notifyUser = (title, body) => {
-    try { navigator.vibrate?.(80); } catch {}
+    try {
+      if (navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(80);
+    } catch {}
     if (window.PocketNative?.notify) {
       window.PocketNative.notify(title, body);
       return;
@@ -800,6 +806,7 @@
       toast('Saved Codespace & Tailscale settings');
       await refreshCodespaceState(true);
       await refreshStatus();
+      await loadProfiles();
       await loadSessions();
       if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
       if ($('tab-terminal').classList.contains('active')) connectTerminal();
@@ -867,7 +874,7 @@
         $('diskMeterFill').className = `progress-fill ${s.diskLevel !== 'ok' ? s.diskLevel : ''}`;
         $('statAgy').textContent = s.agyInstalled ? (s.agyVersion || 'Installed') : 'Missing';
         $('statFfmpeg').textContent = `${s.ffmpegInstalled ? 'ffmpeg OK' : 'no ffmpeg'} · ${s.whisperInstalled ? 'whisper OK' : 'no whisper'}`;
-        $('statVersion').textContent = `v${s.version || '0.1.1-cs'}`;
+        $('statVersion').textContent = `v${s.version || '0.1.2-cs'}`;
         if (s.activeJobs > 0) startJobPolling();
       }
     } catch (err) {
@@ -906,8 +913,158 @@
     } catch {}
   }
 
-  // --- Sessions & Saved Prompts ---
+  // --- Multi-Account Profiles (isolated HOME dirs, shared workspace) ---
+  function getProfileLabel(id) {
+    const p = state.profiles.find((x) => x.id === id);
+    return p ? p.label : (id === 'default' || !id ? 'Default' : id);
+  }
+
+  function renderProfiles() {
+    const list = $('profilesList');
+    const sel = $('profileSelect');
+    const pill = $('termProfilePill');
+    const cliLbl = $('cliProfileLabel');
+    const activeId = state.activeProfileId || 'default';
+    if (pill) pill.textContent = getProfileLabel(activeId);
+    if (cliLbl) cliLbl.textContent = getProfileLabel(activeId);
+
+    if (sel) {
+      sel.innerHTML = '';
+      const items = state.profiles.length ? state.profiles : [{ id: 'default', label: 'Default', isDefault: true }];
+      items.forEach((p) => {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.signedInHint ? `${p.label} ✓` : p.label;
+        if (p.id === activeId) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      const addOpt = document.createElement('option');
+      addOpt.value = '__add__';
+      addOpt.textContent = '+ Add Account…';
+      sel.appendChild(addOpt);
+    }
+
+    if (!list) return;
+    list.innerHTML = '';
+    const items = state.profiles.length ? state.profiles : [{ id: 'default', label: 'Default', isDefault: true }];
+    items.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = `drawer-item ${p.id === activeId ? 'active' : ''}`;
+      row.innerHTML = `
+        <div class="drawer-item-left">
+          <span class="status-dot ${p.signedInHint ? 'online' : ''}" style="width:7px;height:7px;"></span>
+          <span>${escapeHtml(p.label)}</span>
+        </div>
+        ${p.isDefault ? '' : '<button class="drawer-del" title="Remove account">&times;</button>'}`;
+      row.addEventListener('click', (e) => {
+        if (e.target.classList.contains('drawer-del')) return;
+        switchProfile(p.id);
+        closeDrawer();
+      });
+      row.querySelector('.drawer-del')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Delete account profile "${p.label}" and its saved login?`)) return;
+        try {
+          const r = await apiFetch(`/api/profiles/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+          state.profiles = r.profiles || [];
+          state.activeProfileId = r.activeProfileId || 'default';
+          renderProfiles();
+          toast(`Removed ${p.label}`);
+          if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+        } catch (err) { toast(err.message); }
+      });
+      list.appendChild(row);
+    });
+  }
+
+  async function loadProfiles() {
+    try {
+      const r = await apiFetch('/api/profiles');
+      state.profiles = r.profiles || [];
+      state.activeProfileId = r.activeProfileId || 'default';
+      renderProfiles();
+    } catch {}
+  }
+
+  async function switchProfile(profileId, { openTermLogin = false } = {}) {
+    if (profileId === '__add__') return addNewProfileFlow();
+    try {
+      const r = await apiFetch('/api/profiles/active', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profileId }),
+      });
+      state.profiles = r.profiles || [];
+      state.activeProfileId = r.activeProfileId || 'default';
+      renderProfiles();
+      if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+      toast(`Active account: ${getProfileLabel(state.activeProfileId)}`);
+      if (openTermLogin) {
+        switchTab('terminal');
+        setTimeout(() => connectTerminal(() => sendTermInput('agy login\r')), 250);
+      } else if ($('tab-terminal').classList.contains('active')) {
+        connectTerminal();
+      }
+    } catch (err) {
+      toast(err.message);
+      renderProfiles();
+    }
+  }
+
+  async function addNewProfileFlow() {
+    const label = prompt('New account label (e.g. Work, Personal, Gmail2):');
+    if (!label || !label.trim()) { renderProfiles(); return; }
+    try {
+      const r = await apiFetch('/api/profiles', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: label.trim() }),
+      });
+      state.profiles = r.profiles || [];
+      state.activeProfileId = r.activeProfileId || r.profile?.id || 'default';
+      renderProfiles();
+      toast(`Created "${label.trim()}" — run agy login in Term`);
+      if (confirm(`Sign in to "${label.trim()}" now in the Terminal tab?`)) {
+        switchTab('terminal');
+        if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+        setTimeout(() => connectTerminal(() => sendTermInput('agy login\r')), 250);
+      }
+    } catch (err) {
+      toast(err.message);
+      renderProfiles();
+    }
+  }
+
+  $('addProfileBtn')?.addEventListener('click', addNewProfileFlow);
+  $('profileSelect')?.addEventListener('change', (e) => switchProfile(e.target.value));
+
+  // --- Sessions, Chats Modal, CLI Import & Saved Prompts ---
   const getActiveSession = () => state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+
+  function countRunningSessions() {
+    const ids = new Set();
+    state.sessions.forEach((s) => { if (s.running && s.activeRunId) ids.add(s.id); });
+    state.activeRuns.forEach((_v, k) => ids.add(k));
+    return ids.size;
+  }
+
+  function isSessionRunning(sessionId) {
+    if (state.activeRuns.has(sessionId)) return true;
+    const s = state.sessions.find((x) => x.id === sessionId);
+    return Boolean(s && s.running && s.activeRunId);
+  }
+
+  function updateComposerButtons() {
+    const s = getActiveSession();
+    const running = s ? state.activeRuns.has(s.id) : false;
+    $('sendBtn').classList.toggle('hidden', running);
+    $('stopBtn').classList.toggle('hidden', !running);
+    const runCount = countRunningSessions();
+    const badge = $('runningChatsBadge');
+    if (badge) {
+      badge.textContent = `${runCount} live`;
+      badge.classList.toggle('hidden', runCount === 0);
+    }
+    $('activeRunDot')?.classList.toggle('hidden', !s || !isSessionRunning(s.id));
+  }
 
   async function loadSessions() {
     try {
@@ -917,7 +1074,9 @@
         state.activeSessionId = sessions[0]?.id || null;
       }
       renderDrawer();
+      renderChatsModalList();
       renderChat();
+      reattachRunningSessions();
     } catch {}
   }
 
@@ -925,24 +1084,80 @@
     localStorage.setItem('pocket_snippets', JSON.stringify(state.snippets));
   }
 
+  async function createNewSession({ closeModal = false, closeNav = false } = {}) {
+    const s = await apiFetch('/api/sessions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `New Chat ${state.sessions.length + 1}`,
+        profileId: state.activeProfileId || 'default',
+      }),
+    });
+    state.sessions.unshift(s);
+    state.activeSessionId = s.id;
+    renderDrawer();
+    renderChatsModalList();
+    renderChat();
+    if (closeModal) $('chatsModal')?.classList.add('hidden');
+    if (closeNav) closeDrawer();
+    switchTab('chat');
+    $('chatInput')?.focus();
+  }
+
+  async function renameSessionFlow(s) {
+    const next = prompt('Rename chat:', s.title);
+    if (!next || !next.trim() || next.trim() === s.title) return;
+    try {
+      const updated = await apiFetch(`/api/sessions/${s.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: next.trim() }),
+      });
+      const idx = state.sessions.findIndex((x) => x.id === s.id);
+      if (idx >= 0) state.sessions[idx] = updated;
+      renderDrawer();
+      renderChatsModalList();
+      renderChat();
+      toast('Chat renamed');
+    } catch (err) { toast(err.message); }
+  }
+
+  async function deleteSessionFlow(s) {
+    if (isSessionRunning(s.id) && !confirm(`"${s.title}" is running in the background. Stop and delete it?`)) return;
+    const entry = state.activeRuns.get(s.id);
+    if (entry) {
+      entry.stoppedByUser = true;
+      clearTimeout(entry.retryTimer);
+      try { entry.abortCtrl?.abort(); } catch {}
+      state.activeRuns.delete(s.id);
+    }
+    const r = await apiFetch(`/api/sessions/${s.id}`, { method: 'DELETE' });
+    state.sessions = r.sessions;
+    if (!state.sessions.some((x) => x.id === state.activeSessionId)) state.activeSessionId = state.sessions[0]?.id;
+    renderDrawer();
+    renderChatsModalList();
+    renderChat();
+  }
+
   function renderDrawer() {
     const sList = $('sessionsList');
     sList.innerHTML = '';
     state.sessions.forEach((s) => {
+      const running = isSessionRunning(s.id);
       const row = document.createElement('div');
       row.className = `drawer-item ${s.id === state.activeSessionId ? 'active' : ''}`;
-      row.innerHTML = `<span>${escapeHtml(s.title)}</span><button class="drawer-del" title="Delete">&times;</button>`;
+      row.innerHTML = `
+        <div class="drawer-item-left">
+          ${running ? '<span class="status-dot running" style="width:7px;height:7px;"></span>' : ''}
+          <span>${escapeHtml(s.title)}</span>
+        </div>
+        <button class="drawer-del" title="Delete">&times;</button>`;
       row.addEventListener('click', (e) => {
         if (e.target.classList.contains('drawer-del')) return;
         state.activeSessionId = s.id;
-        renderDrawer(); renderChat(); closeDrawer();
+        renderDrawer(); renderChat(); closeDrawer(); switchTab('chat');
       });
       row.querySelector('.drawer-del').addEventListener('click', async (e) => {
         e.stopPropagation();
-        const r = await apiFetch(`/api/sessions/${s.id}`, { method: 'DELETE' });
-        state.sessions = r.sessions;
-        if (!state.sessions.some((x) => x.id === state.activeSessionId)) state.activeSessionId = state.sessions[0]?.id;
-        renderDrawer(); renderChat();
+        await deleteSessionFlow(s);
       });
       sList.appendChild(row);
     });
@@ -970,15 +1185,123 @@
     });
   }
 
-  $('newSessionBtn').addEventListener('click', async () => {
-    const s = await apiFetch('/api/sessions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: `Session ${state.sessions.length + 1}` }),
+  function renderChatsModalList() {
+    const list = $('chatsModalList');
+    if (!list) return;
+    const q = ($('chatSearchInput')?.value || '').trim().toLowerCase();
+    const filtered = state.sessions.filter((s) =>
+      !q || s.title.toLowerCase().includes(q) || (s.conversationId || '').toLowerCase().includes(q)
+    );
+    list.innerHTML = '';
+    if (!filtered.length) {
+      list.innerHTML = '<small class="helper-text">No matching chats.</small>';
+      return;
+    }
+    filtered.forEach((s) => {
+      const running = isSessionRunning(s.id);
+      const prof = getProfileLabel(s.profileId);
+      const row = document.createElement('div');
+      row.className = `chat-row ${s.id === state.activeSessionId ? 'active' : ''}`;
+      row.innerHTML = `
+        <div class="chat-row-main">
+          <div class="chat-row-title-line">
+            ${running ? '<span class="status-dot running" style="width:7px;height:7px;"></span>' : ''}
+            <span class="chat-row-title">${escapeHtml(s.title)}</span>
+          </div>
+          <span class="chat-row-meta">${s.messages?.length || 0} msgs · ${escapeHtml(prof)}${s.conversationId ? ' · Linked' : ''}${running ? ' · Running…' : ''}</span>
+        </div>
+        <div class="chat-row-actions">
+          <button type="button" class="btn-xs ren-chat-btn">Ren</button>
+          <button type="button" class="btn-xs danger del-chat-btn">Del</button>
+        </div>`;
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('.chat-row-actions')) return;
+        state.activeSessionId = s.id;
+        renderDrawer();
+        renderChat();
+        $('chatsModal').classList.add('hidden');
+        switchTab('chat');
+      });
+      row.querySelector('.ren-chat-btn').addEventListener('click', (e) => { e.stopPropagation(); renameSessionFlow(s); });
+      row.querySelector('.del-chat-btn').addEventListener('click', (e) => { e.stopPropagation(); deleteSessionFlow(s); });
+      list.appendChild(row);
     });
-    state.sessions.unshift(s);
-    state.activeSessionId = s.id;
-    renderDrawer(); renderChat(); closeDrawer(); switchTab('chat');
-  });
+  }
+
+  function renderCliConvs() {
+    const list = $('cliConvsList');
+    if (!list) return;
+    const q = ($('chatSearchInput')?.value || '').trim().toLowerCase();
+    const items = state.cliConvs.filter((c) => !q || (c.title || '').toLowerCase().includes(q) || c.id.toLowerCase().includes(q));
+    if (!items.length) {
+      list.innerHTML = '<small class="helper-text">No CLI conversations found for this profile yet.</small>';
+      return;
+    }
+    list.innerHTML = '';
+    items.forEach((c) => {
+      const already = state.sessions.some((s) => s.conversationId === c.id);
+      const row = document.createElement('div');
+      row.className = 'chat-row';
+      row.innerHTML = `
+        <div class="chat-row-main">
+          <span class="chat-row-title">${escapeHtml(c.title || '(untitled)')}</span>
+          <span class="chat-row-meta">${escapeHtml(c.id.slice(0, 8))} · ${escapeHtml(c.modified || c.status || '')}</span>
+        </div>
+        <button type="button" class="btn-xs ${already ? '' : 'accent'} import-cli-btn">${already ? 'Open' : 'Import'}</button>`;
+      row.querySelector('.import-cli-btn').addEventListener('click', async () => {
+        try {
+          const r = await apiFetch('/api/sessions/import', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ conversationId: c.id, title: c.title, profileId: state.activeProfileId || 'default' }),
+          });
+          if (!state.sessions.some((x) => x.id === r.session.id)) state.sessions.unshift(r.session);
+          state.activeSessionId = r.session.id;
+          renderDrawer(); renderChatsModalList(); renderChat();
+          $('chatsModal').classList.add('hidden');
+          switchTab('chat');
+          toast(r.reused ? 'Opened linked chat' : 'Imported CLI chat');
+        } catch (err) { toast(err.message); }
+      });
+      list.appendChild(row);
+    });
+  }
+
+  async function loadCliConversations() {
+    const btn = $('loadCliConvsBtn');
+    const list = $('cliConvsList');
+    btn.disabled = true;
+    btn.textContent = 'Loading…';
+    list.innerHTML = '<small class="helper-text">Reading <code>agy conversations list</code>…</small>';
+    try {
+      const r = await apiFetch(`/api/cli/conversations?profileId=${encodeURIComponent(state.activeProfileId || 'default')}`);
+      state.cliConvs = r.conversations || [];
+      if (!state.cliConvs.length && r.raw) {
+        list.innerHTML = `<pre class="mini-log">${escapeHtml(r.raw)}</pre>`;
+      } else {
+        renderCliConvs();
+      }
+    } catch (err) {
+      list.innerHTML = `<small class="helper-text" style="color:#fca5a5;">${escapeHtml(err.message)}</small>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Load CLI History';
+    }
+  }
+
+  const openChatsModal = () => {
+    $('chatsModal').classList.remove('hidden');
+    $('cliProfileLabel').textContent = getProfileLabel(state.activeProfileId || 'default');
+    renderChatsModalList();
+    if (state.cliConvs.length) renderCliConvs();
+  };
+  $('openChatsBtn')?.addEventListener('click', openChatsModal);
+  $('openChatsFromDrawerBtn')?.addEventListener('click', () => { closeDrawer(); openChatsModal(); });
+  $('closeChatsModalBtn')?.addEventListener('click', () => $('chatsModal').classList.add('hidden'));
+  $('modalNewChatBtn')?.addEventListener('click', () => createNewSession({ closeModal: true }));
+  $('quickNewChatBtn')?.addEventListener('click', () => createNewSession());
+  $('newSessionBtn').addEventListener('click', () => createNewSession({ closeNav: true }));
+  $('chatSearchInput')?.addEventListener('input', () => { renderChatsModalList(); if (state.cliConvs.length) renderCliConvs(); });
+  $('loadCliConvsBtn')?.addEventListener('click', loadCliConversations);
 
   $('addSnippetBtn').addEventListener('click', () => {
     const label = prompt('Snippet title (e.g. Trim intro):');
@@ -991,7 +1314,7 @@
     toast('Saved prompt snippet');
   });
 
-  // --- Chat Rendering (Multi-turn + Markdown + @ Autocomplete + Voice) ---
+  // --- Chat Rendering (Multi-turn + Detached Background Stream + Markdown + @ + Voice) ---
   function renderAttachments() {
     const bar = $('attachmentBar');
     if (!state.attachments.length) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
@@ -1007,19 +1330,26 @@
     if (!s) return;
     $('activeSessionTitle').textContent = s.title;
     $('modelSelect').value = s.model || 'default';
-    $('modeSelect').value = s.mode === 'auto' ? 'accept-edits' : (s.mode || 'accept-edits');
+    $('modeSelect').value = s.mode === 'auto' ? 'accept-edits' : (s.mode || 'turbo');
     $('effortSelect').value = s.effort || 'medium';
     $('convBadge').classList.toggle('hidden', !s.conversationId);
     $('resetConvBtn').classList.toggle('hidden', !s.conversationId);
+    updateComposerButtons();
 
     const box = $('chatMessages');
     box.innerHTML = '';
-    if (!s.messages.length) {
+    const activeEntry = state.activeRuns.get(s.id);
+    const displayMessages = [...(s.messages || [])];
+    if (activeEntry?.liveMsg && !displayMessages.includes(activeEntry.liveMsg)) {
+      displayMessages.push(activeEntry.liveMsg);
+    }
+
+    if (!displayMessages.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.innerHTML = `
         <h2>Ready on your cloud Linux machine</h2>
-        <p>Upload videos in <strong>Files</strong>, use <strong>AI Prep</strong> for frames + audio, or type <strong>@</strong> below to attach workspace files.</p>
+        <p>Background runs stay alive even when you switch apps or lock your phone. Tap <strong>+</strong> for a new chat or type <strong>@</strong> to attach files.</p>
         <div class="quick-chips"></div>`;
       const chips = empty.querySelector('.quick-chips');
       state.snippets.slice(0, 3).forEach((sn) => {
@@ -1039,7 +1369,7 @@
       return Array.from(map.values());
     };
 
-    s.messages.forEach((m, idx) => {
+    displayMessages.forEach((m, idx) => {
       const wrap = document.createElement('div');
       wrap.className = `msg-wrap ${m.role}`;
 
@@ -1058,9 +1388,16 @@
       }
 
       if (m.role === 'assistant') {
-        const md = renderMarkdown(m.text);
+        const md = renderMarkdown(m.text || (activeEntry?.liveMsg === m ? 'Working in background…' : ''));
         if (typeof md === 'string') el.insertAdjacentHTML('beforeend', md);
         else el.appendChild(md);
+
+        if (activeEntry?.liveMsg === m) {
+          const bgNote = document.createElement('div');
+          bgNote.className = 'bg-run-banner';
+          bgNote.innerHTML = `<span class="status-dot running" style="width:6px;height:6px;"></span><span>${activeEntry.reconnecting ? 'Reconnecting stream (task still running on server)…' : 'Running detached — safe to switch apps'}</span>`;
+          el.appendChild(bgNote);
+        }
 
         const denied = m.needsApproval || /cannot prompt for, so it was auto-denied|required the .* permission|--mode auto is not available/i.test(m.text || '');
         if (denied && s.mode !== 'turbo') {
@@ -1073,7 +1410,7 @@
           btn.addEventListener('click', async () => {
             await patchSession({ mode: 'turbo' });
             $('modeSelect').value = 'turbo';
-            const prevUser = s.messages.slice(0, idx).reverse().find((x) => x.role === 'user');
+            const prevUser = displayMessages.slice(0, idx).reverse().find((x) => x.role === 'user');
             if (prevUser) {
               $('chatInput').value = prevUser.text;
               $('chatForm').requestSubmit();
@@ -1190,50 +1527,67 @@
   });
 
   $('attachFileBtn').addEventListener('click', () => switchTab('files'));
-  $('stopBtn').addEventListener('click', () => state.streamAbort?.abort());
 
-  $('chatForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const input = $('chatInput');
-    const text = input.value.trim();
+  // Explicit Stop sends POST /stop to terminate detached agy run
+  $('stopBtn').addEventListener('click', async () => {
     const s = getActiveSession();
-    if (!text || !s) return;
+    if (!s) return;
+    const entry = state.activeRuns.get(s.id);
+    if (!entry) return;
+    entry.stoppedByUser = true;
+    toast('Stopping task…');
+    try {
+      await apiFetch(`/api/chat/runs/${entry.runId}/stop`, { method: 'POST' });
+    } catch {}
+  });
 
-    $('atPopup').classList.add('hidden');
-    const attachments = [...state.attachments];
-    state.attachments = [];
-    renderAttachments();
-    input.value = '';
-    input.style.height = 'auto';
+  function scheduleRunReattach(sessionId, entry, delayMs = 1500) {
+    if (entry.stoppedByUser || !state.activeRuns.has(sessionId)) return;
+    clearTimeout(entry.retryTimer);
+    entry.reconnecting = true;
+    if (sessionId === state.activeSessionId) renderChat();
+    entry.retryTimer = setTimeout(() => {
+      if (state.activeRuns.get(sessionId) === entry) {
+        attachRunStream(sessionId, entry.runId, entry.lastEventId);
+      }
+    }, delayMs);
+  }
 
-    s.messages.push({ role: 'user', text, attachments });
-    const liveMsg = { role: 'assistant', text: '', tools: [] };
-    s.messages.push(liveMsg);
-    renderChat();
-
+  async function attachRunStream(sessionId, runId, fromIndex = 0) {
+    const entry = state.activeRuns.get(sessionId);
+    if (!entry || entry.runId !== runId) return;
+    if (entry.abortCtrl) {
+      try { entry.abortCtrl.abort(); } catch {}
+    }
     const ctrl = new AbortController();
-    state.streamAbort = ctrl;
-    $('sendBtn').classList.add('hidden');
-    $('stopBtn').classList.remove('hidden');
+    entry.abortCtrl = ctrl;
+    entry.reconnecting = false;
+
+    let sawDone = false;
+    let renderScheduled = false;
+    const scheduleRender = () => {
+      if (renderScheduled || sessionId !== state.activeSessionId) return;
+      renderScheduled = true;
+      requestAnimationFrame(() => { renderScheduled = false; renderChat(); });
+    };
 
     try {
-      const headers = { 'Content-Type': 'application/json' };
+      const headers = {};
       if (getToken()) headers['X-Pocket-Token'] = getToken();
-      const res = await fetch(apiUrl('/api/chat/stream'), {
-        method: 'POST', headers, signal: ctrl.signal,
-        body: JSON.stringify({ sessionId: s.id, message: text, attachments }),
+      const res = await fetch(apiUrl(`/api/chat/runs/${encodeURIComponent(runId)}/stream?from=${fromIndex}`), {
+        method: 'GET', headers, signal: ctrl.signal,
       });
+      if (res.status === 404) {
+        // Server restarted — refresh persisted sessions cleanly
+        state.activeRuns.delete(sessionId);
+        await loadSessions();
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
-      let renderScheduled = false;
-      const scheduleRender = () => {
-        if (renderScheduled) return;
-        renderScheduled = true;
-        requestAnimationFrame(() => { renderScheduled = false; renderChat(); });
-      };
 
       while (true) {
         const { value, done } = await reader.read();
@@ -1242,39 +1596,146 @@
         const frames = buf.split('\n\n');
         buf = frames.pop() || '';
         for (const frame of frames) {
+          let eventId = null;
           let eventName = 'message';
           let dataLine = '';
           for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('id:')) eventId = parseInt(line.slice(3).trim(), 10);
             if (line.startsWith('event:')) eventName = line.slice(6).trim();
             if (line.startsWith('data:')) dataLine += line.slice(5).trim();
           }
           if (!dataLine) continue;
+          if (Number.isFinite(eventId) && eventId >= entry.lastEventId) {
+            entry.lastEventId = eventId + 1;
+          }
           const payload = JSON.parse(dataLine);
-          if (eventName === 'init' && payload.conversationId) s.conversationId = payload.conversationId;
-          else if (eventName === 'delta') { liveMsg.text += payload.text || ''; scheduleRender(); }
-          else if (eventName === 'tool') {
-            const idx = liveMsg.tools.findIndex((t) => t.name === payload.name && t.state === 'ACTIVE');
-            if (idx >= 0) liveMsg.tools[idx] = payload;
-            else liveMsg.tools.push(payload);
+          const sess = state.sessions.find((x) => x.id === sessionId);
+          if (eventName === 'init' && payload.conversationId && sess) {
+            sess.conversationId = payload.conversationId;
+          } else if (eventName === 'delta') {
+            entry.liveMsg.text += payload.text || '';
             scheduleRender();
-          } else if (eventName === 'done' && payload.session) {
-            const sIdx = state.sessions.findIndex((x) => x.id === payload.session.id);
-            if (sIdx >= 0) state.sessions[sIdx] = payload.session;
-            $('stopBtn').classList.add('hidden');
-            $('sendBtn').classList.remove('hidden');
-            renderDrawer(); renderChat();
-            notifyUser('Pocket AGY finished', (payload.message?.text || '').slice(0, 100));
+          } else if (eventName === 'tool') {
+            const idx = entry.liveMsg.tools.findIndex((t) => t.name === payload.name && t.state === 'ACTIVE');
+            if (idx >= 0) entry.liveMsg.tools[idx] = payload;
+            else entry.liveMsg.tools.push(payload);
+            scheduleRender();
+          } else if (eventName === 'done') {
+            sawDone = true;
+            clearTimeout(entry.retryTimer);
+            state.activeRuns.delete(sessionId);
+            if (payload.session) {
+              const sIdx = state.sessions.findIndex((x) => x.id === payload.session.id);
+              if (sIdx >= 0) state.sessions[sIdx] = { ...payload.session, running: false, activeRunId: null };
+            }
+            renderDrawer();
+            renderChatsModalList();
+            updateComposerButtons();
+            if (sessionId === state.activeSessionId) renderChat();
+            if (!payload.message?.cancelled) {
+              notifyUser('Pocket AGY finished', (payload.message?.text || '').slice(0, 100));
+            }
+            return;
           }
         }
       }
+      // Stream closed cleanly by proxy/OS before `done` — NEVER treat as fatal; auto-reattach!
+      if (!sawDone && state.activeRuns.get(sessionId) === entry) {
+        scheduleRunReattach(sessionId, entry, 1200);
+      }
     } catch (err) {
-      if (err.name === 'AbortError') liveMsg.text += (liveMsg.text ? '\n' : '') + '[Stopped]';
-      else { liveMsg.text = `Error: ${err.message}`; liveMsg.error = true; }
+      if (ctrl.signal.aborted && entry.abortCtrl !== ctrl) return; // superseded by newer stream
+      if (!sawDone && state.activeRuns.get(sessionId) === entry) {
+        scheduleRunReattach(sessionId, entry, 2000);
+      }
+    }
+  }
+
+  function reattachRunningSessions() {
+    state.sessions.forEach((s) => {
+      if (s.running && s.activeRunId && !state.activeRuns.has(s.id)) {
+        const entry = {
+          runId: s.activeRunId,
+          lastEventId: 0,
+          abortCtrl: null,
+          liveMsg: { role: 'assistant', text: '', tools: [] },
+          reconnecting: false,
+          retryTimer: null,
+          stoppedByUser: false,
+        };
+        state.activeRuns.set(s.id, entry);
+        attachRunStream(s.id, s.activeRunId, 0);
+      } else if (s.running && s.activeRunId && state.activeRuns.has(s.id)) {
+        const entry = state.activeRuns.get(s.id);
+        if (entry.reconnecting) {
+          clearTimeout(entry.retryTimer);
+          attachRunStream(s.id, entry.runId, entry.lastEventId);
+        }
+      }
+    });
+    updateComposerButtons();
+  }
+
+  $('chatForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('chatInput');
+    const text = input.value.trim();
+    const s = getActiveSession();
+    if (!text || !s) return;
+    if (state.activeRuns.has(s.id)) {
+      toast('Wait for this chat to finish, tap Stop, or tap + for a new chat');
+      return;
+    }
+
+    $('atPopup').classList.add('hidden');
+    const attachments = [...state.attachments];
+    state.attachments = [];
+    renderAttachments();
+    input.value = '';
+    input.style.height = 'auto';
+
+    s.messages.push({ role: 'user', text, attachments, ts: new Date().toISOString() });
+    const liveMsg = { role: 'assistant', text: '', tools: [] };
+    const entry = {
+      runId: null,
+      lastEventId: 0,
+      abortCtrl: null,
+      liveMsg,
+      reconnecting: false,
+      retryTimer: null,
+      stoppedByUser: false,
+    };
+
+    try {
+      const r = await apiFetch('/api/chat/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: s.id,
+          message: text,
+          attachments,
+          profileId: state.activeProfileId || 'default',
+        }),
+      });
+      entry.runId = r.run.id;
+      s.running = true;
+      s.activeRunId = r.run.id;
+      s.profileId = state.activeProfileId || s.profileId || 'default';
+      state.activeRuns.set(s.id, entry);
+      renderDrawer();
+      renderChatsModalList();
       renderChat();
-    } finally {
-      state.streamAbort = null;
-      $('stopBtn').classList.add('hidden');
-      $('sendBtn').classList.remove('hidden');
+      attachRunStream(s.id, entry.runId, 0);
+    } catch (err) {
+      if (err.status === 409 && err.data?.activeRun?.id) {
+        entry.runId = err.data.activeRun.id;
+        state.activeRuns.set(s.id, entry);
+        attachRunStream(s.id, entry.runId, 0);
+        toast('Reattached to running task');
+      } else {
+        s.messages.push({ role: 'assistant', text: `Error: ${err.message}`, error: true, ts: new Date().toISOString() });
+        renderChat();
+      }
     }
   });
 
@@ -1782,6 +2243,7 @@
     fitXterm();
     const qs = new URLSearchParams();
     if (getToken()) qs.set('t', getToken());
+    qs.set('profile', state.activeProfileId || 'default');
     if (state.term) {
       qs.set('cols', String(state.term.cols || 80));
       qs.set('rows', String(state.term.rows || 24));
@@ -1813,6 +2275,7 @@
         if (/Signed in as /i.test(state.termRawTail)) {
           sessionStorage.removeItem('pocket_oauth_url');
           $('oauthBanner').classList.add('hidden');
+          loadProfiles();
         }
       }
       if (msg.type === 'exit') $('termStatus').textContent = `Exited (${msg.code})`;
@@ -1832,10 +2295,16 @@
     };
   }
 
-  // Instantly reattach to persistent tmux session when returning from Chrome (Google sign-in!)
+  // Instantly reattach to persistent tmux session & detached chat runs when returning from Chrome/background!
   const resumeTerminalIfNeeded = () => {
     if (!csBusy) refreshCodespaceState(true);
     refreshStatus();
+    state.activeRuns.forEach((entry, sessionId) => {
+      if (entry.reconnecting && !entry.stoppedByUser) {
+        clearTimeout(entry.retryTimer);
+        attachRunStream(sessionId, entry.runId, entry.lastEventId);
+      }
+    });
     if ($('tab-terminal').classList.contains('active') && (!state.termWs || state.termWs.readyState > 1)) {
       setTimeout(() => connectTerminal(), 250);
     }
@@ -1877,7 +2346,10 @@
   $('termReconnectBtn').addEventListener('click', () => connectTerminal());
   $('termResetBtn')?.addEventListener('click', async () => {
     if (!confirm('Close current shell (including any running login) and start a fresh one?')) return;
-    await apiFetch('/api/term/reset', { method: 'POST' });
+    await apiFetch('/api/term/reset', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: state.activeProfileId || 'default' }),
+    });
     sessionStorage.removeItem('pocket_oauth_url');
     $('oauthBanner').classList.add('hidden');
     state.term?.clear();
@@ -1980,6 +2452,7 @@
       return;
     }
     await refreshStatus();
+    await loadProfiles();
     await loadSessions();
     pollJobs();
   })();

@@ -14,8 +14,10 @@ const QRCode = require('qrcode');
 const { Client: SSHClient } = require('ssh2');
 const { MediaJobQueue, execFileAsync } = require('./lib/jobs');
 const { ChunkedUploadStore } = require('./lib/uploads');
+const { ChatRunManager, parseCliConversationsList } = require('./lib/chat_runs');
+const { ProfileStore } = require('./lib/profiles');
 
-const SERVER_VERSION = '0.1.1-cs';
+const SERVER_VERSION = '0.1.2-cs';
 const IS_CODESPACES = process.env.CODESPACES === 'true' || Boolean(process.env.CODESPACE_NAME);
 const CODESPACE_NAME = process.env.CODESPACE_NAME || null;
 const CODESPACE_REPO = process.env.GITHUB_REPOSITORY || null;
@@ -707,62 +709,205 @@ app.post('/api/hub/stop', async (_req, res) => {
   }
 });
 
-// --- API: Sessions CRUD ---
+// --- Multi-Account Profile Store & Detached Background Chat Run Manager ---
+const profileStore = new ProfileStore({
+  dataDir: DATA_DIR,
+  defaultHomeDir: HOME_DIR,
+  readJson,
+  writeJsonAtomic,
+});
+
+const chatRuns = new ChatRunManager({
+  readSessions: () => readJson(SESSIONS_FILE, []),
+  writeSessions: (data) => writeJsonAtomic(SESSIONS_FILE, data),
+  getAgyBin: getLocalAgyBin,
+  workspaceRoot: WORKSPACE_ROOT,
+  homeDir: HOME_DIR,
+  shQuote,
+});
+
+// --- API: Multi-Account Profiles (isolated HOME directories, shared workspace) ---
+app.get('/api/profiles', (_req, res) => {
+  res.json(profileStore.list());
+});
+
+app.post('/api/profiles', (req, res) => {
+  try {
+    const { label } = req.body || {};
+    res.status(201).json(profileStore.create(label));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/profiles/active', (req, res) => {
+  try {
+    const { profileId } = req.body || {};
+    res.json(profileStore.setActive(profileId));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/profiles/:id', (req, res) => {
+  try {
+    const id = req.params.id;
+    // Stop any running chat on this profile before deleting it
+    for (const r of chatRuns.listActive()) {
+      if (r.profileId === id) chatRuns.stop(r.id);
+    }
+    res.json(profileStore.remove(id));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+// --- API: Sessions CRUD + CLI History Import ---
+function enrichSessions(sessions) {
+  const activeRuns = chatRuns.listActive();
+  return sessions.map((s) => {
+    const run = activeRuns.find((r) => r.sessionId === s.id);
+    return {
+      ...s,
+      profileId: s.profileId || 'default',
+      activeRunId: run ? run.id : null,
+      running: Boolean(run),
+    };
+  });
+}
+
 app.get('/api/sessions', (_req, res) => {
-  res.json(readJson(SESSIONS_FILE, []));
+  res.json(enrichSessions(readJson(SESSIONS_FILE, [])));
 });
 
 app.post('/api/sessions', (req, res) => {
   const sessions = readJson(SESSIONS_FILE, []);
-  const { title, model = 'default', mode = 'auto', effort = 'medium' } = req.body || {};
+  const { title, model = 'default', mode = 'turbo', effort = 'medium', profileId } = req.body || {};
+  const activeProfileId = profileId || profileStore.getActiveProfileId();
+  const now = new Date().toISOString();
   const session = {
     id: 'sess_' + crypto.randomBytes(6).toString('hex'),
     title: String(title || `Session ${sessions.length + 1}`).slice(0, 80),
     model,
     mode,
     effort,
+    profileId: activeProfileId,
     conversationId: null,
-    createdAt: new Date().toISOString(),
+    createdAt: now,
+    updatedAt: now,
     messages: [],
   };
   sessions.unshift(session);
   writeJsonAtomic(SESSIONS_FILE, sessions);
-  res.status(201).json(session);
+  res.status(201).json({ ...session, activeRunId: null, running: false });
+});
+
+app.post('/api/sessions/import', (req, res) => {
+  const { conversationId, title, profileId } = req.body || {};
+  const cid = String(conversationId || '').trim();
+  if (!cid) return res.status(400).json({ error: 'conversationId is required' });
+  const targetProfile = profileId || profileStore.getActiveProfileId();
+  const sessions = readJson(SESSIONS_FILE, []);
+  const existing = sessions.find((s) => s.conversationId === cid);
+  if (existing) {
+    return res.json({ session: existing, reused: true });
+  }
+  const now = new Date().toISOString();
+  const session = {
+    id: 'sess_' + crypto.randomBytes(6).toString('hex'),
+    title: String(title || `CLI ${cid.slice(0, 8)}`).slice(0, 80),
+    model: 'default',
+    mode: 'turbo',
+    effort: 'medium',
+    profileId: targetProfile,
+    conversationId: cid,
+    importedFromCli: true,
+    createdAt: now,
+    updatedAt: now,
+    messages: [
+      {
+        id: 'm_' + crypto.randomBytes(4).toString('hex'),
+        role: 'assistant',
+        text: `Linked to existing Antigravity CLI conversation \`${cid}\`. Send a message below to continue it with full context.`,
+        ts: now,
+      },
+    ],
+  };
+  sessions.unshift(session);
+  writeJsonAtomic(SESSIONS_FILE, sessions);
+  res.status(201).json({ session: { ...session, activeRunId: null, running: false }, reused: false });
+});
+
+app.get('/api/cli/conversations', async (req, res) => {
+  try {
+    const profileId = String(req.query.profileId || profileStore.getActiveProfileId());
+    const profileHome = profileStore.getHomeDir(profileId);
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+    let r;
+    if (state.mode === 'local') {
+      r = await execFileAsync(getLocalAgyBin(), ['conversations', 'list', '--limit', String(limit)], {
+        cwd: WORKSPACE_ROOT,
+        env: { ...process.env, HOME: profileHome, PATH: `${HOME_DIR}/.local/bin:${profileHome}/.local/bin:${process.env.PATH || ''}` },
+      });
+    } else if (state.ssh.connected) {
+      r = await sshExec(`export PATH="$HOME/.local/bin:$PATH"; cd "$HOME/workspace"; agy conversations list --limit ${limit}`);
+    } else {
+      return res.status(400).json({ error: 'Not connected', conversations: [] });
+    }
+    const conversations = parseCliConversationsList(r.stdout);
+    res.json({
+      ok: r.code === 0,
+      profileId,
+      conversations,
+      raw: conversations.length ? undefined : (r.stdout || r.stderr || '').trim().slice(0, 800),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message, conversations: [] });
+  }
 });
 
 app.patch('/api/sessions/:id', (req, res) => {
   const sessions = readJson(SESSIONS_FILE, []);
   const s = sessions.find((item) => item.id === req.params.id);
   if (!s) return res.status(404).json({ error: 'Session not found' });
-  const { title, model, mode, effort, resetConversation } = req.body || {};
-  if (title !== undefined) s.title = String(title).slice(0, 80);
+  const { title, model, mode, effort, profileId, conversationId, resetConversation } = req.body || {};
+  if (title !== undefined) s.title = String(title).trim().slice(0, 80) || s.title;
   if (model !== undefined) s.model = String(model);
   if (mode !== undefined) s.mode = String(mode);
   if (effort !== undefined) s.effort = String(effort);
+  if (profileId !== undefined) s.profileId = String(profileId || 'default');
+  if (conversationId !== undefined) s.conversationId = conversationId ? String(conversationId) : null;
   if (resetConversation) s.conversationId = null;
+  s.updatedAt = new Date().toISOString();
   writeJsonAtomic(SESSIONS_FILE, sessions);
-  res.json(s);
+  const run = chatRuns.findActiveBySession(s.id);
+  res.json({ ...s, activeRunId: run ? run.id : null, running: Boolean(run) });
 });
 
 app.delete('/api/sessions/:id', (req, res) => {
+  const active = chatRuns.findActiveBySession(req.params.id);
+  if (active) chatRuns.stop(active.id);
   let sessions = readJson(SESSIONS_FILE, []).filter((item) => item.id !== req.params.id);
   if (sessions.length === 0) {
+    const now = new Date().toISOString();
     sessions.push({
       id: 'sess_' + crypto.randomBytes(6).toString('hex'),
       title: 'Main Workspace',
       model: 'default',
-      mode: 'auto',
+      mode: 'turbo',
       effort: 'medium',
+      profileId: profileStore.getActiveProfileId(),
       conversationId: null,
-      createdAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
       messages: [],
     });
   }
   writeJsonAtomic(SESSIONS_FILE, sessions);
-  res.json({ ok: true, sessions });
+  res.json({ ok: true, sessions: enrichSessions(sessions) });
 });
 
-// --- API: Multi-Turn Streaming Chat (SSE backed by agy --output-format stream-json) ---
+// --- API: Detached Background Chat Runs (survives app switches & network drops!) ---
 function buildAgyChatArgs(session, fullPrompt) {
   const cliArgs = ['-p', fullPrompt, '--output-format', 'stream-json'];
   if (session.conversationId) {
@@ -781,174 +926,92 @@ function buildAgyChatArgs(session, fullPrompt) {
   return cliArgs;
 }
 
-app.post('/api/chat/stream', async (req, res) => {
-  const { sessionId, message, attachments = [] } = req.body || {};
+function enqueueChatRun({ sessionId, message, attachments = [], profileId }) {
   const promptText = String(message || '').trim();
-  if (!promptText) return res.status(400).json({ error: 'Message is empty' });
-
+  if (!promptText) {
+    const err = new Error('Message is empty');
+    err.status = 400;
+    throw err;
+  }
   const sessions = readJson(SESSIONS_FILE, []);
   const session = sessions.find((s) => s.id === sessionId) || sessions[0];
-  if (!session) return res.status(404).json({ error: 'Session not found' });
+  if (!session) {
+    const err = new Error('Session not found');
+    err.status = 404;
+    throw err;
+  }
+  const activeProfileId = profileId || session.profileId || profileStore.getActiveProfileId();
+  session.profileId = activeProfileId;
+  const profileHome = profileStore.getHomeDir(activeProfileId);
 
   const fullPrompt = attachments.length
     ? `${promptText}\n\nAttached workspace files: ${attachments.join(', ')}`
     : promptText;
-
   const cliArgs = buildAgyChatArgs(session, fullPrompt);
 
-  session.messages.push({
+  const userMsg = {
     id: 'm_' + crypto.randomBytes(4).toString('hex'),
     role: 'user',
     text: promptText,
     attachments,
+    profileId: activeProfileId,
     ts: new Date().toISOString(),
-  });
+  };
+  session.messages.push(userMsg);
+  session.updatedAt = userMsg.ts;
   writeJsonAtomic(SESSIONS_FILE, sessions);
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  let clientClosed = false;
-  let childProc = null;
-  let sshStream = null;
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      clientClosed = true;
-      try { childProc?.kill('SIGTERM'); } catch {}
-      try { sshStream?.close(); } catch {}
-    }
+  const run = chatRuns.start({
+    session,
+    promptText,
+    cliArgs,
+    mode: state.mode,
+    profileHome,
+    profileId: activeProfileId,
+    sshClient: state.ssh.connected ? state.ssh.client : null,
   });
+  return { run, session: { ...session, activeRunId: run.id, running: true } };
+}
 
-  const emit = (event, data) => {
-    if (!clientClosed && !res.writableEnded) {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    }
-  };
-
-  let accText = '';
-  const tools = [];
-  let lineBuf = '';
-  let stderrBuf = '';
-  let sawJson = false;
-  let finalized = false;
-
-  const processLine = (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    try {
-      const obj = JSON.parse(trimmed);
-      sawJson = true;
-      if (obj.event === 'init') {
-        const cid = obj.init?.conversation_id || obj.conversation_id;
-        if (cid) {
-          session.conversationId = cid;
-          emit('init', { conversationId: cid });
-        }
-        return;
-      }
-      if (obj.event === 'step_update') {
-        const su = obj.step_update || obj;
-        if (su.conversation_id) session.conversationId = su.conversation_id;
-        if (su.step_type === 'tool') {
-          const toolEntry = {
-            name: su.tool_name || 'tool',
-            state: su.state || 'ACTIVE',
-            info: su.tool_info || null,
-          };
-          const existingIdx = tools.findIndex((t) => t.name === toolEntry.name && t.state === 'ACTIVE');
-          if (existingIdx >= 0) tools[existingIdx] = toolEntry;
-          else tools.push(toolEntry);
-          emit('tool', toolEntry);
-        } else if (su.text_delta) {
-          accText += su.text_delta;
-          emit('delta', { text: su.text_delta });
-        }
-        return;
-      }
-      if (obj.event === 'result') {
-        const r = obj.result || obj;
-        if (!accText && typeof r.response === 'string') {
-          accText = r.response;
-          emit('delta', { text: r.response });
-        }
-        if (r.conversation_id) session.conversationId = r.conversation_id;
-        emit('meta', { usage: r.usage || null, duration: r.duration_seconds || null });
-      }
-    } catch {
-      if (!sawJson) {
-        accText += (accText ? '\n' : '') + trimmed;
-        emit('delta', { text: (accText === trimmed ? '' : '\n') + trimmed });
-      }
-    }
-  };
-
-  const finalize = (code) => {
-    if (finalized) return;
-    finalized = true;
-    if (lineBuf.trim()) processLine(lineBuf);
-    const finalText = (accText || stderrBuf || 'No output returned by agy.').trim();
-    const needsApproval = /cannot prompt for, so it was auto-denied|required the .* permission/i.test(finalText + '\n' + stderrBuf);
-    const assistantMsg = {
-      id: 'm_' + crypto.randomBytes(4).toString('hex'),
-      role: 'assistant',
-      text: finalText,
-      tools: tools.length ? tools : undefined,
-      needsApproval: needsApproval || undefined,
-      error: code !== 0,
-      ts: new Date().toISOString(),
-    };
-    const latestSessions = readJson(SESSIONS_FILE, []);
-    const target = latestSessions.find((s) => s.id === session.id);
-    if (target) {
-      target.conversationId = session.conversationId || target.conversationId;
-      target.messages.push(assistantMsg);
-      if (target.messages.length === 2 && target.title.startsWith('Session ')) {
-        target.title = promptText.slice(0, 36);
-      }
-      writeJsonAtomic(SESSIONS_FILE, latestSessions);
-      emit('done', { message: assistantMsg, session: target, code });
-    } else {
-      emit('done', { message: assistantMsg, session, code });
-    }
-    if (!res.writableEnded) res.end();
-  };
-
-  if (state.mode === 'local') {
-    childProc = spawn(getLocalAgyBin(), cliArgs, {
-      cwd: WORKSPACE_ROOT,
-      env: { ...process.env, PATH: `${HOME_DIR}/.local/bin:${process.env.PATH || ''}` },
-    });
-    childProc.stdout.on('data', (chunk) => {
-      lineBuf += chunk.toString('utf8');
-      const parts = lineBuf.split('\n');
-      lineBuf = parts.pop() || '';
-      parts.forEach(processLine);
-    });
-    childProc.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
-    childProc.on('error', (err) => { stderrBuf += `Failed to launch agy: ${err.message}`; finalize(1); });
-    childProc.on('close', (code) => finalize(code ?? 0));
-    return;
+app.post('/api/chat/start', (req, res) => {
+  try {
+    const { run, session } = enqueueChatRun(req.body || {});
+    res.status(202).json({ ok: true, run, session });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message, activeRun: err.activeRun || null });
   }
+});
 
-  if (!state.ssh.connected || !state.ssh.client) {
-    stderrBuf = 'SSH is not connected.';
-    return finalize(1);
+app.get('/api/chat/runs', (_req, res) => {
+  res.json({ runs: chatRuns.list(), active: chatRuns.listActive() });
+});
+
+app.get('/api/chat/runs/:id', (req, res) => {
+  const run = chatRuns.get(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Chat run not found' });
+  res.json({ run });
+});
+
+app.get('/api/chat/runs/:id/stream', (req, res) => {
+  const rawFrom = req.query.from ?? req.headers['last-event-id'] ?? '0';
+  const fromIdx = parseInt(String(rawFrom), 10) || 0;
+  chatRuns.attachSse(req.params.id, req, res, fromIdx);
+});
+
+app.post('/api/chat/runs/:id/stop', (req, res) => {
+  const run = chatRuns.stop(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Chat run not found' });
+  res.json({ ok: true, run });
+});
+
+// Backwards-compatible SSE endpoint — now backed by detached ChatRunManager (never kills agy on disconnect!)
+app.post('/api/chat/stream', (req, res) => {
+  try {
+    const { run } = enqueueChatRun(req.body || {});
+    chatRuns.attachSse(run.id, req, res, 0);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
   }
-  const cmd = `export PATH="$HOME/.local/bin:$PATH"; cd "$HOME/workspace"; agy ${cliArgs.map(shQuote).join(' ')}`;
-  state.ssh.client.exec(cmd, (err, stream) => {
-    if (err) { stderrBuf = err.message; return finalize(1); }
-    sshStream = stream;
-    stream.on('data', (chunk) => {
-      lineBuf += chunk.toString('utf8');
-      const parts = lineBuf.split('\n');
-      lineBuf = parts.pop() || '';
-      parts.forEach(processLine);
-    });
-    stream.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
-    stream.on('close', (code) => finalize(code ?? 0));
-  });
 });
 
 // --- API: Chunked / Resumable Uploads ---
@@ -1318,15 +1381,23 @@ app.get('*', (_req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws/terminal' });
 
+function getTermSessionName(profileId) {
+  const clean = String(profileId || 'default').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!clean || clean === 'default') return 'pocket-term';
+  return `pocket-term-${clean.slice(0, 24)}`;
+}
+
 // --- API: Optional terminal reset ---
-app.post('/api/term/reset', async (_req, res) => {
+app.post('/api/term/reset', async (req, res) => {
   try {
+    const profileId = String(req.body?.profileId || req.query?.profile || 'default');
+    const tmuxName = getTermSessionName(profileId);
     if (state.mode === 'local') {
-      await execFileAsync('tmux', ['kill-session', '-t', 'pocket-term']);
+      await execFileAsync('tmux', ['kill-session', '-t', tmuxName]);
     } else if (state.ssh.connected) {
-      await sshExec('tmux kill-session -t pocket-term 2>/dev/null || true');
+      await sshExec(`tmux kill-session -t ${shQuote(tmuxName)} 2>/dev/null || true`);
     }
-    res.json({ ok: true });
+    res.json({ ok: true, profileId, tmuxSession: tmuxName });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1362,23 +1433,31 @@ wss.on('connection', (ws, req) => {
     const bridgePath = path.join(__dirname, 'lib', 'pty_bridge.py');
     const cols = parseInt(url.searchParams.get('cols') || '80', 10) || 80;
     const rows = parseInt(url.searchParams.get('rows') || '24', 10) || 24;
+    const reqProfileId = String(url.searchParams.get('profile') || profileStore.getActiveProfileId() || 'default');
+    const profileHome = profileStore.getHomeDir(reqProfileId);
+    const tmuxName = getTermSessionName(reqProfileId);
+    const pathEnv = `${HOME_DIR}/.local/bin:${profileHome}/.local/bin:${process.env.PATH || ''}`;
     const termEnv = {
       ...process.env,
+      HOME: profileHome,
+      POCKET_PROFILE: reqProfileId,
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
       PTY_COLS: String(cols),
       PTY_ROWS: String(rows),
-      PATH: `${HOME_DIR}/.local/bin:${process.env.PATH || ''}`,
+      PATH: pathEnv,
     };
 
-    // Wrap shell inside persistent tmux session 'pocket-term' so app switches & WS drops keep agy login alive!
+    // Wrap shell inside persistent per-profile tmux session so app switches & WS drops keep agy login alive!
     const attachCmd = [
-      `export PATH=${shQuote(`${HOME_DIR}/.local/bin:${process.env.PATH || ''}`)}`,
+      `export HOME=${shQuote(profileHome)}`,
+      `export POCKET_PROFILE=${shQuote(reqProfileId)}`,
+      `export PATH=${shQuote(pathEnv)}`,
       'if command -v tmux >/dev/null 2>&1; then',
-      `  tmux has-session -t pocket-term 2>/dev/null || tmux new-session -d -s pocket-term -c ${shQuote(WORKSPACE_ROOT)}`,
-      '  tmux set-option -t pocket-term status off >/dev/null 2>&1 || true',
-      '  tmux set-option -t pocket-term history-limit 5000 >/dev/null 2>&1 || true',
-      '  exec tmux attach-session -t pocket-term',
+      `  tmux has-session -t ${shQuote(tmuxName)} 2>/dev/null || tmux new-session -d -s ${shQuote(tmuxName)} -c ${shQuote(WORKSPACE_ROOT)} "export HOME=${profileHome.replace(/"/g, '\\"')}; export PATH=${pathEnv.replace(/"/g, '\\"')}; exec /bin/bash -l"`,
+      `  tmux set-option -t ${shQuote(tmuxName)} status off >/dev/null 2>&1 || true`,
+      `  tmux set-option -t ${shQuote(tmuxName)} history-limit 5000 >/dev/null 2>&1 || true`,
+      `  exec tmux attach-session -t ${shQuote(tmuxName)}`,
       'else',
       '  exec /bin/bash -i',
       'fi',
@@ -1473,6 +1552,9 @@ function gracefulShutdown(signal) {
       try { client.terminate(); } catch {}
     }
     wss.close();
+  } catch {}
+  try {
+    chatRuns.stopAll();
   } catch {}
   try {
     for (const j of jobQueue.list()) {
