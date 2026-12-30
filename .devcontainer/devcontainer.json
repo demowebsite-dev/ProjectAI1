@@ -1,0 +1,41 @@
+{
+  "name": "Pocket AGY Codespaces (2c / 8GB / 32GB)",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "runArgs": [
+    "--device=/dev/net/tun"
+  ],
+  "capAdd": [
+    "CAP_NET_ADMIN",
+    "CAP_MKNOD",
+    "CAP_NET_RAW"
+  ],
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/tailscale/codespace/tailscale:latest": {
+      "version": "latest"
+    }
+  },
+  "forwardPorts": [
+    4500
+  ],
+  "portsAttributes": {
+    "4500": {
+      "label": "Pocket AGY CS",
+      "onAutoForward": "silent"
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postStartCommand": "bash .devcontainer/start.sh",
+  "customizations": {
+    "codespaces": {
+      "openFiles": []
+    }
+  }
+}

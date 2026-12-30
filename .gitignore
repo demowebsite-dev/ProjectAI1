@@ -13,3 +13,6 @@ venv.bak/
 leadfinder.db
 *.log
 *.egg-info/
+
+# Pocket AGY uploaded media (do not commit videos)
+uploads/

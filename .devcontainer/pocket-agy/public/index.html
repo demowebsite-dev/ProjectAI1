@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0e1013" />
+  <meta name="description" content="Pocket AGY Codespaces — 1-click Android companion for Antigravity CLI inside GitHub Codespaces (2-core / 8GB / 32GB) via Tailscale." />
+  <title>Pocket AGY CS — GitHub Codespaces Workspace</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/vendor/xterm.css" />
+  <link rel="stylesheet" href="/vendor/github-dark.min.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="menuBtn" class="icon-btn" aria-label="Open menu">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <div class="brand-group">
+          <div class="brand-row">
+            <span id="statusDot" class="status-dot offline"></span>
+            <h1 class="brand-title">Pocket AGY CS</h1>
+          </div>
+          <span id="hostSubtitle" class="host-subtitle">Not connected</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="diskChip" class="stat-chip" title="Uploads vs 15 GB-month free storage">-- / 15 GB</span>
+        <button id="connectBtn" class="btn-subtle">Connect</button>
+      </div>
+    </header>
+
+    <!-- 1-Click GitHub Codespace Control Bar -->
+    <div id="csBar" class="cs-bar">
+      <div class="cs-meta">
+        <span id="csDot" class="status-dot offline"></span>
+        <div class="cs-text">
+          <span id="csName" class="cs-name">GitHub Codespace</span>
+          <span id="csStateText" class="cs-sub">Link a GitHub token for 1-click Start / Stop</span>
+        </div>
+      </div>
+      <div class="cs-actions">
+        <button id="csSetupBtn" class="btn-xs accent">Setup</button>
+        <button id="csStartBtn" class="btn-start btn-sm hidden">Start</button>
+        <button id="csStopBtn" class="btn-stop-cs btn-sm hidden">Stop</button>
+        <button id="csRefreshBtn" class="icon-btn cs-icon-btn hidden" title="Refresh Codespace state" aria-label="Refresh Codespace state">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Offline / Stopped Alert Banner -->
+    <div id="pausedBanner" class="alert-banner hidden">
+      <span id="pausedBannerText">Codespace is stopped or unreachable.</span>
+      <div class="alert-actions">
+        <button id="bannerStartBtn" class="btn-xs accent hidden">Start Now</button>
+        <button id="retryConnBtn" class="btn-xs">Retry</button>
+      </div>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tab-bar five-tabs" role="tablist">
+      <button class="tab-btn active" data-tab="chat" role="tab">Chat</button>
+      <button class="tab-btn" data-tab="hub" role="tab">Hub</button>
+      <button class="tab-btn" data-tab="files" role="tab">Files<span id="jobsBadge" class="tab-badge hidden">0</span></button>
+      <button class="tab-btn" data-tab="terminal" role="tab">Term</button>
+      <button class="tab-btn" data-tab="system" role="tab">Setup</button>
+    </nav>
+
+    <!-- Drawer Backdrop & Sidebar -->
+    <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+    <aside id="drawer" class="drawer" aria-label="Sessions and tools">
+      <div class="drawer-header">
+        <span class="drawer-title">Pocket AGY CS</span>
+        <button id="closeDrawerBtn" class="icon-btn" aria-label="Close menu">&times;</button>
+      </div>
+
+      <section class="drawer-section">
+        <div class="section-head">
+          <span>Sessions</span>
+          <button id="newSessionBtn" class="btn-xs">+ New</button>
+        </div>
+        <div id="sessionsList" class="drawer-list"></div>
+      </section>
+
+      <section class="drawer-section">
+        <div class="section-head">
+          <span>Saved Prompts</span>
+          <button id="addSnippetBtn" class="btn-xs">+ Add</button>
+        </div>
+        <div id="snippetsList" class="drawer-list"></div>
+      </section>
+
+      <section class="drawer-section" style="margin-top:auto;">
+        <button id="openConnectFromDrawer" class="btn-primary full">Codespace &amp; Tailscale Settings</button>
+      </section>
+    </aside>
+
+    <!-- Main Content Views -->
+    <main class="main-area">
+      <!-- CHAT TAB -->
+      <section id="tab-chat" class="tab-panel active">
+        <div class="chat-toolbar">
+          <div class="chat-session-meta">
+            <span id="activeSessionTitle" class="session-title">Main Workspace</span>
+            <span id="convBadge" class="badge hidden" title="Multi-turn conversation linked">Linked</span>
+            <button id="resetConvBtn" class="btn-xs hidden" title="Start fresh context">Reset</button>
+          </div>
+          <div class="chat-controls">
+            <select id="modelSelect" class="select-sm" aria-label="Model">
+              <option value="default">Default</option>
+              <option value="gemini-helium">Helium</option>
+              <option value="gemini-neon">Neon</option>
+              <option value="gemini-carbon">Carbon</option>
+              <option value="gemini-hydrogen">Hydrogen</option>
+            </select>
+            <select id="modeSelect" class="select-sm" aria-label="Execution mode">
+              <option value="turbo" selected>Turbo</option>
+              <option value="accept-edits">Edits</option>
+              <option value="plan">Plan</option>
+              <option value="default">Ask</option>
+            </select>
+            <select id="effortSelect" class="select-sm" aria-label="Reasoning effort">
+              <option value="low">Low</option>
+              <option value="medium" selected>Med</option>
+              <option value="high">High</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="chatMessages" class="chat-messages"></div>
+
+        <div id="atPopup" class="at-popup hidden"></div>
+        <div id="attachmentBar" class="attachment-bar hidden"></div>
+
+        <form id="chatForm" class="composer">
+          <button type="button" id="attachFileBtn" class="icon-btn" title="Browse or upload file">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          </button>
+          <button type="button" id="micBtn" class="icon-btn" title="Voice prompt">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+          </button>
+          <textarea id="chatInput" rows="1" placeholder="Message agy..." autocomplete="off"></textarea>
+          <button type="button" id="stopBtn" class="btn-danger-subtle send-btn hidden">Stop</button>
+          <button type="submit" id="sendBtn" class="btn-primary send-btn">Send</button>
+        </form>
+      </section>
+
+      <!-- HUB TAB -->
+      <section id="tab-hub" class="tab-panel">
+        <div class="hub-bar">
+          <div class="hub-controls">
+            <span id="hubBadge" class="badge">Stopped</span>
+            <button id="hubStartTopBtn" class="btn-primary btn-sm">Start Hub</button>
+            <button id="hubStopTopBtn" class="btn-subtle btn-sm">Stop</button>
+            <button id="hubCopyUrlBtn" class="btn-subtle btn-sm">Copy URL</button>
+          </div>
+          <div class="hub-url-row">
+            <input id="hubUrlInput" type="url" placeholder="http://localhost:4400/#t=<token>" autocomplete="off" />
+            <button id="hubLoadBtn" class="btn-primary btn-sm">Load</button>
+            <a id="hubOpenExtBtn" href="#" target="_blank" rel="noopener noreferrer" class="btn-subtle btn-sm">Open</a>
+          </div>
+        </div>
+        <div id="hubHint" class="hub-empty">
+          <h3>Official <code>agy --hub</code> Visual Workspace</h3>
+          <p>Runs Antigravity’s full browser workspace (diffs, artifacts, files, integrated terminal) in a persistent <code>tmux</code> session on port <code>4400</code>.</p>
+          <p class="helper-text">Because <code>agy --hub</code> checks <code>Host</code>/<code>Origin</code> for security, open it over <code>ssh -L 4400:127.0.0.1:4400</code> or paste any reachable URL above.</p>
+          <pre id="hubCmdBox" class="mini-log hidden"></pre>
+        </div>
+        <iframe id="hubFrame" class="hub-frame hidden" title="Antigravity Hub Workspace" sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals"></iframe>
+      </section>
+
+      <!-- FILES & VIDEO STUDIO TAB -->
+      <section id="tab-files" class="tab-panel">
+        <div class="files-toolbar">
+          <div id="fileBreadcrumbs" class="breadcrumbs">workspace /</div>
+          <div class="files-actions">
+            <button id="newFolderBtn" class="btn-subtle btn-sm">+ Dir</button>
+            <button id="toggleSelectBtn" class="btn-subtle btn-sm">Select</button>
+            <button id="batchDelBtn" class="btn-danger-subtle btn-sm hidden">Delete (0)</button>
+            <button id="refreshFilesBtn" class="btn-subtle btn-sm">Refresh</button>
+            <label class="btn-primary btn-sm upload-label">
+              + Upload
+              <input id="fileInput" type="file" hidden multiple accept="*/*" />
+            </label>
+          </div>
+        </div>
+
+        <div id="uploadProgressCard" class="upload-progress hidden">
+          <div class="upload-progress-row">
+            <span id="uploadFileName">Uploading...</span>
+            <span id="uploadPercent">0%</span>
+          </div>
+          <div class="progress-track"><div id="uploadProgressFill" class="progress-fill"></div></div>
+          <div class="upload-progress-row" style="margin-top:4px; margin-bottom:0;">
+            <small id="uploadSubtext" class="mono muted">Chunked resumable transfer</small>
+            <button type="button" id="cancelUploadBtn" class="btn-xs">Cancel</button>
+          </div>
+        </div>
+
+        <div id="jobsDrawer" class="jobs-drawer hidden"></div>
+
+        <div id="filePreviewPanel" class="preview-panel hidden">
+          <div class="preview-head">
+            <span id="previewTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Preview</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="previewDownloadBtn" class="btn-xs accent">Download</button>
+              <button id="closePreviewBtn" class="icon-btn">&times;</button>
+            </div>
+          </div>
+          <div id="previewBody" class="preview-body"></div>
+        </div>
+
+        <div id="filesList" class="files-list"></div>
+      </section>
+
+      <!-- TERMINAL TAB -->
+      <section id="tab-terminal" class="tab-panel">
+        <div class="term-toolbar">
+          <span id="termStatus" class="term-status">Disconnected</span>
+          <div class="term-actions">
+            <button id="termLoginBtn" class="btn-primary btn-sm">agy Login</button>
+            <button id="termReconnectBtn" class="btn-subtle btn-sm">Reconnect</button>
+            <button id="termResetBtn" class="btn-subtle btn-sm" title="Kill and restart shell">New Shell</button>
+            <button id="termClearBtn" class="btn-subtle btn-sm">Clear</button>
+          </div>
+        </div>
+
+        <div id="oauthBanner" class="oauth-banner hidden">
+          <div class="oauth-top-row">
+            <span>Google sign-in ready (session stays alive!):</span>
+            <a id="oauthLink" href="#" target="_blank" rel="noopener noreferrer" class="btn-primary btn-sm">Open Sign-In</a>
+          </div>
+          <form id="oauthCodeForm" class="oauth-code-row">
+            <input id="oauthCodeInput" type="text" placeholder="Paste Google code here..." autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <button type="submit" class="btn-primary btn-sm">Submit</button>
+          </form>
+        </div>
+
+        <div id="xtermHost" class="xterm-host"></div>
+
+        <div class="term-keys">
+          <button class="key-btn" data-key="\r">Enter</button>
+          <button class="key-btn" data-key="\t">Tab</button>
+          <button class="key-btn" data-key="\x03">Ctrl+C</button>
+          <button class="key-btn" data-key="\x04">Ctrl+D</button>
+          <button class="key-btn" data-key="\x1b">Esc</button>
+          <button class="key-btn" data-key="\x1b[A">&uarr;</button>
+          <button class="key-btn" data-key="\x1b[B">&darr;</button>
+          <button class="key-btn" data-key="ls -la uploads/\r">ls uploads</button>
+          <button class="key-btn" data-key="cat ~/.pocket-agy/startup.log | tail -n 20\r">startup.log</button>
+          <button class="key-btn" data-key="agy --version\r">agy -v</button>
+        </div>
+      </section>
+
+      <!-- SETUP / SYSTEM TAB -->
+      <section id="tab-system" class="tab-panel">
+        <div class="system-grid">
+          <div class="card">
+            <h3>Codespace Resources</h3>
+            <div class="metric-row"><span>CPU / Arch</span><strong id="statCpu">--</strong></div>
+            <div class="metric-row"><span>RAM</span><strong id="statRam">--</strong></div>
+            <div class="metric-row"><span>Disk (container)</span><strong id="statDisk">--</strong></div>
+            <div class="metric-row"><span>uploads/ (15 GB quota)</span><strong id="statUploads">--</strong></div>
+            <div class="metric-row"><span>Free hours est.</span><strong id="statHours">60 hrs/mo (2c)</strong></div>
+            <div class="metric-row"><span>Parallel ffmpeg</span><strong id="statConcurrency">1 (2-core safe)</strong></div>
+            <div class="metric-row"><span>Antigravity CLI</span><strong id="statAgy">--</strong></div>
+            <div class="metric-row"><span>ffmpeg / whisper</span><strong id="statFfmpeg">--</strong></div>
+            <div class="metric-row"><span>Server</span><strong id="statVersion">--</strong></div>
+            <div class="progress-track" style="margin-top:10px;"><div id="diskMeterFill" class="progress-fill"></div></div>
+            <div id="diskBreakdown" class="disk-breakdown"></div>
+            <div class="btn-row">
+              <button id="cleanAllUploadsBtn" class="btn-danger-subtle btn-sm">Clean uploads/</button>
+              <button id="cleanOldUploadsBtn" class="btn-subtle btn-sm">Clean &gt;7 days</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>One-Tap Provisioner</h3>
+            <p class="helper-text">Installs/updates <code>agy</code>, <code>tmux</code>, <code>python3</code>, and <code>ffmpeg</code>. On 2-core CPUs, stick to <code>tiny</code>/<code>base</code> Whisper models if installing locally.</p>
+            <div class="btn-row">
+              <button id="provisionBtn" class="btn-primary btn-sm">Check / Install Tools</button>
+              <button id="updateAgyBtn" class="btn-subtle btn-sm">Update agy</button>
+              <button id="installWhisperBtn" class="btn-subtle btn-sm">Install Whisper</button>
+            </div>
+            <pre id="provisionLog" class="mini-log hidden"></pre>
+          </div>
+
+          <div class="card">
+            <h3>QR Pairing &amp; Security</h3>
+            <p class="helper-text">Scan to link another phone tab (never shares your GitHub PAT). Rotate your Pocket access token anytime.</p>
+            <div class="btn-row">
+              <button id="showQrBtn" class="btn-primary btn-sm">Show Pairing QR</button>
+              <button id="rotateTokenBtn" class="btn-danger-subtle btn-sm">Rotate Token</button>
+              <button id="enableNotifBtn" class="btn-subtle btn-sm">Enable Alerts</button>
+            </div>
+            <div id="qrBox" class="qr-box hidden">
+              <img id="qrImg" alt="Pairing QR code" />
+              <small id="qrUrlText" class="mono muted"></small>
+            </div>
+          </div>
+
+          <div id="snapshotCard" class="card">
+            <h3>GitHub Codespaces Free Limits</h3>
+            <p class="helper-text">
+              <strong>2-core · 8 GB · 32 GB disk</strong> gives <strong>60 hrs/mo</strong> free (120 core-hours ÷ 2).
+              Stopped codespaces still count against the <strong>15 GB-month</strong> shared storage quota, auto-stop at idle timeout (max <strong>12 hrs</strong> continuous), and auto-delete after <strong>30 inactive days</strong> — push code to Git and tap <strong>Stop</strong> when done!
+            </p>
+            <div class="btn-row">
+              <a href="https://github.com/codespaces" target="_blank" rel="noopener noreferrer" class="btn-subtle btn-sm">Open Codespaces</a>
+              <a href="https://github.com/settings/codespaces" target="_blank" rel="noopener noreferrer" class="btn-subtle btn-sm">Timeout &amp; Secrets</a>
+              <button id="dismissSnapBtn" class="btn-subtle btn-sm">Dismiss</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Connect Modal (Codespaces + Tailscale) -->
+    <div id="connectModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>Codespace &amp; Tailscale Setup</h2>
+          <button id="closeConnectModal" class="icon-btn">&times;</button>
+        </div>
+
+        <form id="remoteServerForm" class="stack">
+          <div class="section-subhead">1. One-Click Start / Stop (GitHub API)</div>
+          <label class="field">
+            <span>GitHub Token (classic PAT, <code>codespace</code> scope only)</span>
+            <input id="csPatInput" type="password" placeholder="ghp_... (stored only on this phone)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <div class="btn-row" style="margin-top:0;">
+            <button type="button" id="csLoadListBtn" class="btn-subtle full">Load My Codespaces</button>
+          </div>
+          <label class="field">
+            <span>Select Codespace</span>
+            <select id="csSelect" class="select-field">
+              <option value="">— Paste token &amp; tap Load —</option>
+            </select>
+          </label>
+          <div id="csSpecWarn" class="cs-warn hidden"></div>
+          <label class="check-row">
+            <input id="csAutoStartChk" type="checkbox" />
+            <span>Auto-start codespace when app opens</span>
+          </label>
+
+          <div class="section-subhead" style="margin-top:6px;">2. Tailscale / Server Connection</div>
+          <label class="field">
+            <span>Server URL (fixed Tailscale URL or <code>#t=</code> link)</span>
+            <input id="remoteUrlInput" type="text" placeholder="http://pocket-codespace:4500" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <label class="field">
+            <span>Access Token (<code>POCKET_ACCESS_TOKEN</code> secret)</span>
+            <input id="remoteTokenInput" type="text" placeholder="Paste token (optional if in URL)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          </label>
+          <div id="csErrorBox" class="error-box hidden"></div>
+          <div class="btn-row">
+            <button type="submit" class="btn-primary full">Save &amp; Connect</button>
+            <button type="button" id="clearRemoteUrlBtn" class="btn-subtle">Reset URL</button>
+          </div>
+          <div class="btn-row" style="margin-top:2px;">
+            <button type="button" id="openHostedUiBtn" class="btn-subtle full">Open Live Server UI</button>
+          </div>
+        </form>
+
+        <details class="advanced-box" style="margin-top:12px; border-top:1px solid var(--border); padding-top:10px;">
+          <summary>Quick 1-time secret checklist</summary>
+          <div class="helper-text" style="margin-top:6px;">
+            1. <strong><code>.devcontainer/</code></strong> is pushed to <code>ProjectAI1</code> (rebuild once after adding secrets).<br />
+            2. In GitHub Settings → Secrets → <strong>Codespaces</strong>, add:<br />
+            &nbsp;&nbsp;• <code>TS_AUTH_KEY</code> (reusable key from Tailscale admin)<br />
+            &nbsp;&nbsp;• <code>POCKET_ACCESS_TOKEN</code> (any random secret string)<br />
+            3. Keep the <strong>Tailscale</strong> app signed in on your phone.<br />
+            4. Create a classic PAT with only <code>codespace</code> checked and paste above.
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <!-- In-App Code / Text Editor Modal -->
+    <div id="editorModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h2 id="editorTitle" class="mono">Edit File</h2>
+          <button id="closeEditorBtn" class="icon-btn">&times;</button>
+        </div>
+        <textarea id="editorTextarea" class="code-editor" spellcheck="false" autocapitalize="off"></textarea>
+        <div class="btn-row" style="justify-content:flex-end;">
+          <button id="editorCancelBtn" class="btn-subtle">Cancel</button>
+          <button id="editorSaveBtn" class="btn-primary">Save File</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Video Trim Modal -->
+    <div id="trimModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="trimTitle">Trim Video</h2>
+          <button id="closeTrimBtn" class="icon-btn">&times;</button>
+        </div>
+        <form id="trimForm" class="stack">
+          <label class="field">
+            <span>Start (seconds or HH:MM:SS)</span>
+            <input id="trimStartInput" type="text" value="00:00:00" />
+          </label>
+          <label class="field">
+            <span>End (seconds or HH:MM:SS, blank = end)</span>
+            <input id="trimEndInput" type="text" placeholder="00:00:30" />
+          </label>
+          <label class="check-row">
+            <input id="trimFastCopy" type="checkbox" checked />
+            <span>Fast stream copy (instant, keyframe-aligned)</span>
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="btn-primary full">Start Trim Job</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/vendor/marked.umd.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/vendor/highlight.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "pocket-agy-codespaces",
+  "version": "0.1.0",
+  "description": "Lightweight Android companion & cloud workspace for Antigravity CLI inside GitHub Codespaces (2-core / 8GB / 32GB) with Tailscale + 1-click Start/Stop.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js --mode=local",
+    "local": "node server.js --mode=local"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "dompurify": "^3.5.2",
+    "express": "^4.21.2",
+    "marked": "^18.4.4",
+    "multer": "^2.5.0",
+    "qrcode": "^1.5.4",
+    "ssh2": "^1.16.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^8.7.2",
+    "@capacitor/core": "^9.2.1",
+    "@highlightjs/cdn-assets": "^11.13.0"
+  }
+}
