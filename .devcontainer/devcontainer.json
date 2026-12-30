@@ -6,14 +6,6 @@
     "memory": "8gb",
     "storage": "32gb"
   },
-  "runArgs": [
-    "--device=/dev/net/tun"
-  ],
-  "capAdd": [
-    "CAP_NET_ADMIN",
-    "CAP_MKNOD",
-    "CAP_NET_RAW"
-  ],
   "features": {
     "ghcr.io/devcontainers/features/node:1": {
       "version": "22"
