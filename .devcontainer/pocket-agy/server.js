@@ -15,7 +15,7 @@ const { Client: SSHClient } = require('ssh2');
 const { MediaJobQueue, execFileAsync } = require('./lib/jobs');
 const { ChunkedUploadStore } = require('./lib/uploads');
 
-const SERVER_VERSION = '0.1.0-cs';
+const SERVER_VERSION = '0.1.1-cs';
 const IS_CODESPACES = process.env.CODESPACES === 'true' || Boolean(process.env.CODESPACE_NAME);
 const CODESPACE_NAME = process.env.CODESPACE_NAME || null;
 const CODESPACE_REPO = process.env.GITHUB_REPOSITORY || null;
@@ -1462,3 +1462,29 @@ server.listen(PORT, HOST, () => {
   const tok = getCurrentToken();
   if (tok) console.log(`Token auth enabled (${tok.length} chars)`);
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; shutting down cleanly...`);
+  try {
+    for (const client of wss.clients) {
+      try { client.terminate(); } catch {}
+    }
+    wss.close();
+  } catch {}
+  try {
+    for (const j of jobQueue.list()) {
+      if (j.status === 'running' || j.status === 'queued') jobQueue.cancel(j.id);
+    }
+  } catch {}
+  try {
+    server.close(() => process.exit(0));
+  } catch {
+    process.exit(0);
+  }
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

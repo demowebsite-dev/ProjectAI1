@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocket-agy-cs-v1';
+const CACHE_NAME = 'pocket-agy-cs-v2';
 const ASSETS = [
   '/', '/index.html', '/styles.css', '/app.js', '/manifest.json',
   '/vendor/xterm.js', '/vendor/xterm.css', '/vendor/addon-fit.js',

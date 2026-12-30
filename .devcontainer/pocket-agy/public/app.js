@@ -183,8 +183,82 @@
 
   let csListCache = [];
   let csLiveState = null;
+  let csPendingOp = null;
+  let csServerReachable = false;
   let csBusy = false;
   let csElapsedTimer = null;
+  let csPollTimer = null;
+  let csTransitionState = null;
+  let csTransitionSince = 0;
+  let csLastErrorMsg = null;
+
+  const TRANSITION_STATES = new Set([
+    'Starting', 'ShuttingDown', 'Stopping', 'Rebuilding',
+    'Provisioning', 'Queued', 'Awaiting', 'Updating',
+    'Exporting', 'Archiving', 'Moved',
+  ]);
+  const STOPPING_STATES = new Set(['ShuttingDown', 'Stopping']);
+
+  function isCsStuckShuttingDown() {
+    if (!STOPPING_STATES.has(csLiveState)) return false;
+    const elapsedSec = csTransitionSince ? Math.floor((Date.now() - csTransitionSince) / 1000) : 0;
+    return elapsedSec >= 75 || (csPendingOp === false && elapsedSec >= 12);
+  }
+
+  function clearTransitionPoll() {
+    if (csPollTimer) {
+      clearTimeout(csPollTimer);
+      csPollTimer = null;
+    }
+  }
+
+  function trackTransition(nextState, pendingOp) {
+    csPendingOp = typeof pendingOp === 'boolean' ? pendingOp : null;
+    if (TRANSITION_STATES.has(nextState)) {
+      if (csTransitionState !== nextState || !csTransitionSince) {
+        csTransitionState = nextState;
+        csTransitionSince = Date.now();
+      }
+    } else {
+      csTransitionState = null;
+      csTransitionSince = 0;
+      csLastErrorMsg = null;
+      clearTransitionPoll();
+    }
+  }
+
+  function showStuckBanner(msg, { showStart = false, showGh = true } = {}) {
+    $('pausedBannerText').textContent = msg;
+    $('bannerStartBtn')?.classList.toggle('hidden', !showStart);
+    $('bannerOpenGhLink')?.classList.toggle('hidden', !showGh);
+    $('pausedBanner')?.classList.remove('hidden');
+  }
+
+  function hideBanner() {
+    $('pausedBanner')?.classList.add('hidden');
+    $('bannerStartBtn')?.classList.add('hidden');
+    $('bannerOpenGhLink')?.classList.add('hidden');
+  }
+
+  function scheduleTransitionPoll() {
+    clearTransitionPoll();
+    if (csBusy || !csCfg.getPat() || !csCfg.getName()) return;
+    if (!TRANSITION_STATES.has(csLiveState)) return;
+    const elapsedSec = csTransitionSince ? Math.floor((Date.now() - csTransitionSince) / 1000) : 0;
+    const delayMs = elapsedSec >= 90 ? 10000 : 4000;
+    csPollTimer = setTimeout(async () => {
+      if (csBusy || !TRANSITION_STATES.has(csLiveState)) return;
+      const prev = csLiveState;
+      const cs = await refreshCodespaceState(true);
+      if (cs && cs.state === 'Shutdown' && STOPPING_STATES.has(prev)) {
+        toast(`${csCfg.getDisplay()} stopped cleanly`);
+      } else if (cs && cs.state === 'Available' && prev === 'Starting') {
+        toast(`${csCfg.getDisplay()} is running`);
+        await refreshStatus();
+        await loadSessions();
+      }
+    }, delayMs);
+  }
 
   function parseMachineSpecs(cs) {
     const m = cs?.machine || {};
@@ -192,6 +266,35 @@
     const memGb = m.memory_in_bytes ? Math.round(m.memory_in_bytes / 1073741824) : 8;
     const diskGb = m.storage_in_bytes ? Math.round(m.storage_in_bytes / 1073741824) : 32;
     return { cpus, memGb, diskGb, estHours: Math.floor(120 / Math.max(1, cpus)) };
+  }
+
+  function shortStateLabel(st) {
+    if (st === 'Available') return 'On';
+    if (st === 'Shutdown') return 'Off';
+    if (st === 'ShuttingDown' || st === 'Stopping') return 'Stopping';
+    if (st === 'Starting') return 'Starting';
+    return st || '?';
+  }
+
+  function normalizeServerInput(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return { origin: null, token: null };
+    if (/^[#?]?t=/.test(s)) return { origin: null, token: s.replace(/^[#?]?t=/, '') };
+    if (s.includes('://')) {
+      const u = new URL(s);
+      const tm = (u.hash || '').match(/t=([^&]+)/) || (u.search || '').match(/t=([^&]+)/);
+      return { origin: u.origin, token: tm ? decodeURIComponent(tm[1]) : null };
+    }
+    // Bare IPv4 / Tailscale MagicDNS / host:port (e.g. 100.73.102.18) -> http://host:4500
+    if (/^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(s) || /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/.*)?$/i.test(s) || /^localhost(:\d+)?(\/.*)?$/i.test(s)) {
+      const withScheme = `http://${s}`;
+      const u = new URL(withScheme);
+      const hasExplicitPort = /:\d+/.test(s.split('/')[0]);
+      const origin = hasExplicitPort ? u.origin : `http://${u.hostname}:4500`;
+      const tm = (u.hash || '').match(/t=([^&]+)/) || (u.search || '').match(/t=([^&]+)/);
+      return { origin, token: tm ? decodeURIComponent(tm[1]) : null };
+    }
+    return { origin: null, token: s };
   }
 
   async function ghCsFetch(path, opts = {}, patOverride = '') {
@@ -213,7 +316,10 @@
       if (res.status === 401) throw new Error('GitHub token invalid or expired');
       if (res.status === 403) throw new Error('GitHub token needs classic "codespace" scope');
       const msg = (data && typeof data === 'object' && data.message) ? data.message : `GitHub HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -242,8 +348,7 @@
       const opt = document.createElement('option');
       opt.value = cs.name;
       const label = cs.display_name || cs.name;
-      const repo = cs.repository?.name || '';
-      opt.textContent = `${label}${repo ? ' · ' + repo : ''} (${sp.cpus}c/${sp.memGb}G · ${sp.estHours}h/mo) [${cs.state}]`;
+      opt.textContent = `${label} · ${sp.cpus}c/${sp.memGb}G · ${sp.estHours}h (${shortStateLabel(cs.state)})`;
       if (cs.name === selectedName) opt.selected = true;
       sel.appendChild(opt);
     });
@@ -294,21 +399,30 @@
     startBtn.disabled = false;
     stopBtn.disabled = false;
 
-    if (st === 'Available') {
+    if (st === 'Available' || (csServerReachable && STOPPING_STATES.has(st))) {
       dot.className = 'status-dot online';
       const startedAt = csCfg.getStartedAt();
       const mins = startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 60000)) : null;
-      const runTag = mins !== null ? `Running ${mins}m` : 'Running';
+      const runTag = st === 'Available' ? (mins !== null ? `Running ${mins}m` : 'Running') : 'Online (GH syncing)';
       $('csStateText').textContent = statusTextOverride || `${runTag} · ${specsTag}`;
       startBtn.classList.add('hidden');
       stopBtn.classList.remove('hidden');
       $('bannerStartBtn')?.classList.add('hidden');
-    } else if (st === 'Starting' || st === 'Rebuilding' || st === 'Provisioning' || st === 'Stopping' || st === 'ShuttingDown') {
+    } else if (TRANSITION_STATES.has(st)) {
       dot.className = 'status-dot starting';
-      $('csStateText').textContent = statusTextOverride || `${st}… · ${specsTag}`;
-      startBtn.classList.add('hidden');
-      stopBtn.classList.add('hidden');
-      $('bannerStartBtn')?.classList.add('hidden');
+      const elapsedSec = csTransitionSince ? Math.floor((Date.now() - csTransitionSince) / 1000) : 0;
+      const pretty = st === 'ShuttingDown' ? 'Shutting down' : st;
+      if (isCsStuckShuttingDown()) {
+        $('csStateText').textContent = statusTextOverride || `Stuck stopping (${elapsedSec}s) · ${specsTag}`;
+        startBtn.classList.remove('hidden');
+        stopBtn.classList.add('hidden');
+        showStuckBanner(csLastErrorMsg || `GitHub stuck on "${st}" (${elapsedSec}s). Tap Start/Retry, or open GitHub to check it.`, { showStart: true, showGh: true });
+      } else {
+        $('csStateText').textContent = statusTextOverride || `${pretty}… ${elapsedSec > 0 ? elapsedSec + 's ' : ''}· ${specsTag}`;
+        startBtn.classList.add('hidden');
+        stopBtn.classList.add('hidden');
+        $('bannerStartBtn')?.classList.add('hidden');
+      }
     } else {
       dot.className = 'status-dot offline';
       const label = st === 'Shutdown' ? 'Stopped' : st;
@@ -322,8 +436,20 @@
   function startUptimeTicker() {
     clearInterval(csElapsedTimer);
     csElapsedTimer = setInterval(() => {
-      if (csLiveState === 'Available' && !csBusy) renderCsBar();
-    }, 30000);
+      if ((csLiveState === 'Available' || TRANSITION_STATES.has(csLiveState)) && !csBusy) renderCsBar();
+    }, 5000);
+  }
+
+  async function probeServerReachable() {
+    if (!getServerBase()) return false;
+    try {
+      await apiFetch('/api/app-info', {}, 0);
+      csServerReachable = true;
+      return true;
+    } catch {
+      csServerReachable = false;
+      return false;
+    }
   }
 
   async function loadCodespacesList() {
@@ -353,12 +479,14 @@
 
   async function refreshCodespaceState(silent = true) {
     if (!csCfg.getPat() || !csCfg.getName()) {
+      clearTransitionPoll();
       renderCsBar();
       return null;
     }
     try {
       const cs = await ghCsFetch(`/user/codespaces/${encodeURIComponent(csCfg.getName())}`);
       csLiveState = cs?.state || 'Unknown';
+      trackTransition(csLiveState, cs?.pending_operation);
       const sp = parseMachineSpecs(cs);
       localStorage.setItem('cs_cpus', String(sp.cpus));
       localStorage.setItem('cs_memory_gb', String(sp.memGb));
@@ -366,10 +494,22 @@
       if (cs?.display_name) localStorage.setItem('cs_display_name', cs.display_name);
       if (cs?.repository?.full_name) localStorage.setItem('cs_repo', cs.repository.full_name);
       if (csLiveState === 'Available') {
+        csServerReachable = true;
         if (!csCfg.getStartedAt()) localStorage.setItem('cs_started_at', String(Date.now()));
+        hideBanner();
         startUptimeTicker();
+      } else if (STOPPING_STATES.has(csLiveState)) {
+        // Check if container is actually still answering Tailscale while GitHub reports ShuttingDown
+        if (getServerBase()) await probeServerReachable();
+        startUptimeTicker();
+        scheduleTransitionPoll();
+      } else if (TRANSITION_STATES.has(csLiveState)) {
+        startUptimeTicker();
+        scheduleTransitionPoll();
       } else {
+        csServerReachable = false;
         localStorage.removeItem('cs_started_at');
+        if (csLiveState === 'Shutdown') clearTransitionPoll();
       }
       renderCsBar();
       return cs;
@@ -387,25 +527,80 @@
       openConnect();
       return;
     }
+    if (!auto) sessionStorage.removeItem('cs_user_stopped');
+    clearTransitionPoll();
     csBusy = true;
     const t0 = Date.now();
     const sec = () => Math.max(0, Math.round((Date.now() - t0) / 1000));
-    $('pausedBanner')?.classList.add('hidden');
+    hideBanner();
     $('csStartBtn').classList.add('hidden');
     $('csStopBtn').classList.add('hidden');
     renderCsBar(`${auto ? 'Auto-starting' : 'Starting'} container… 0s`);
 
     try {
-      await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}/start`, { method: 'POST' });
-      csLiveState = 'Starting';
+      // If GitHub is still actively shutting down (not wedged), wait cleanly before calling /start
+      if (STOPPING_STATES.has(csLiveState) && csPendingOp !== false) {
+        let settled = false;
+        for (let i = 0; i < 15; i++) {
+          renderCsBar(`Waiting for previous stop… ${sec()}s`);
+          const cur = await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}`);
+          csLiveState = cur?.state || csLiveState;
+          trackTransition(csLiveState, cur?.pending_operation);
+          if (csLiveState === 'Shutdown' || csLiveState === 'Available') {
+            settled = true;
+            break;
+          }
+          if (csPendingOp === false && i >= 3) break;
+          await new Promise((r) => setTimeout(r, 4000));
+        }
+        if (csLiveState === 'Available') {
+          if (await probeServerReachable()) {
+            toast(`${csCfg.getDisplay()} is already online!`);
+            return;
+          }
+        }
+        if (!settled && STOPPING_STATES.has(csLiveState)) {
+          throw new Error('GitHub is still shutting down this codespace. Check github.com/codespaces or try again in a minute.');
+        }
+      }
+
+      if (csLiveState !== 'Available') {
+        try {
+          await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}/start`, { method: 'POST' });
+          csLiveState = 'Starting';
+          trackTransition('Starting', true);
+        } catch (startErr) {
+          if (startErr.status === 409) {
+            // GitHub returns 409 either when already running OR when wedged in ShuttingDown!
+            if (await probeServerReachable()) {
+              csLiveState = 'Available';
+              trackTransition('Available', false);
+              toast(`${csCfg.getDisplay()} is already online!`);
+              return;
+            }
+            const cur = await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}`).catch(() => null);
+            if (cur?.state) {
+              csLiveState = cur.state;
+              trackTransition(csLiveState, cur.pending_operation);
+            }
+            if (STOPPING_STATES.has(csLiveState)) {
+              throw new Error('GitHub backend stuck in ShuttingDown (HTTP 409). Open GitHub Codespaces to recover or recreate it.');
+            }
+            if (csLiveState !== 'Available' && csLiveState !== 'Starting') throw startErr;
+          } else {
+            throw startErr;
+          }
+        }
+      }
 
       // Phase 1: Wait until GitHub reports Available (max ~120s)
-      let ready = false;
-      for (let i = 0; i < 30; i++) {
+      let ready = csLiveState === 'Available';
+      for (let i = 0; !ready && i < 30; i++) {
         await new Promise((r) => setTimeout(r, 4000));
         renderCsBar(`Starting container… ${sec()}s`);
         const cs = await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}`);
         csLiveState = cs?.state || csLiveState;
+        trackTransition(csLiveState, cs?.pending_operation);
         if (csLiveState === 'Available') {
           ready = true;
           localStorage.setItem('cs_started_at', String(Date.now()));
@@ -414,6 +609,9 @@
         }
         if (csLiveState === 'Shutdown') {
           throw new Error('Codespace stopped unexpectedly during startup');
+        }
+        if (STOPPING_STATES.has(csLiveState) && csPendingOp === false && i >= 4) {
+          throw new Error('GitHub backend stuck in ShuttingDown. Open GitHub Codespaces to check or recreate it.');
         }
       }
       if (!ready) throw new Error('Timed out waiting for GitHub Codespace to boot');
@@ -426,6 +624,7 @@
           try {
             await apiFetch('/api/app-info', {}, 0);
             appUp = true;
+            csServerReachable = true;
             break;
           } catch (err) {
             if (err.status === 401) {
@@ -435,6 +634,7 @@
           await new Promise((r) => setTimeout(r, 3000));
         }
         if (!appUp) {
+          csServerReachable = false;
           toast('Codespace running, but Tailscale URL unreachable — check Tailscale app on phone');
         } else {
           toast(`${csCfg.getDisplay()} ready in ${sec()}s!`);
@@ -444,12 +644,16 @@
         toast(`${csCfg.getDisplay()} started — now set Tailscale URL in Setup`);
       }
     } catch (err) {
+      csLastErrorMsg = err.message;
       toast(err.message);
-      $('pausedBannerText').textContent = err.message;
-      $('pausedBanner').classList.remove('hidden');
+      showStuckBanner(err.message, {
+        showStart: csLiveState === 'Shutdown' || isCsStuckShuttingDown(),
+        showGh: /github|shuttingdown|stuck|409|timed out/i.test(err.message),
+      });
     } finally {
       csBusy = false;
       renderCsBar();
+      if (TRANSITION_STATES.has(csLiveState)) scheduleTransitionPoll();
       await refreshStatus();
       await loadSessions();
     }
@@ -460,21 +664,52 @@
     const name = csCfg.getName();
     if (!csCfg.getPat() || !name) return;
     if (!confirm(`Stop "${csCfg.getDisplay()}" now to save your monthly free hours?`)) return;
+    sessionStorage.setItem('cs_user_stopped', '1');
+    clearTransitionPoll();
     csBusy = true;
-    renderCsBar('Stopping codespace…');
+    const t0 = Date.now();
+    const sec = () => Math.max(0, Math.round((Date.now() - t0) / 1000));
+    csLiveState = 'ShuttingDown';
+    trackTransition('ShuttingDown', true);
+    renderCsBar('Stopping codespace… 0s');
     try {
       await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}/stop`, { method: 'POST' });
-      csLiveState = 'Shutdown';
-      localStorage.removeItem('cs_started_at');
       if (state.termWs) { try { state.termWs.close(); } catch {} state.termWs = null; }
+      csServerReachable = false;
       $('statusDot').className = 'status-dot offline';
-      $('hostSubtitle').textContent = 'Codespace stopped';
-      toast('Codespace stopped — free hours saved');
+      $('hostSubtitle').textContent = 'Stopping codespace…';
+
+      // Poll honestly until GitHub confirms Shutdown (max ~75s before handing off to stuck banner/background poll)
+      let stopped = false;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        renderCsBar(`Stopping codespace… ${sec()}s`);
+        const cur = await ghCsFetch(`/user/codespaces/${encodeURIComponent(name)}`);
+        csLiveState = cur?.state || csLiveState;
+        trackTransition(csLiveState, cur?.pending_operation);
+        if (csLiveState === 'Shutdown') {
+          stopped = true;
+          break;
+        }
+        if (STOPPING_STATES.has(csLiveState) && csPendingOp === false && sec() >= 15) {
+          break;
+        }
+      }
+      if (stopped) {
+        localStorage.removeItem('cs_started_at');
+        $('hostSubtitle').textContent = 'Codespace stopped';
+        hideBanner();
+        toast('Codespace stopped — free hours saved');
+      } else {
+        showStuckBanner(`Still "${csLiveState}" after ${sec()}s — checking automatically or open GitHub.`, { showStart: false, showGh: true });
+      }
     } catch (err) {
       toast(err.message);
+      await refreshCodespaceState(true);
     } finally {
       csBusy = false;
       renderCsBar();
+      if (TRANSITION_STATES.has(csLiveState)) scheduleTransitionPoll();
     }
   }
 
@@ -549,18 +784,15 @@
           localStorage.setItem('cs_memory_gb', String(sp.memGb));
           localStorage.setItem('cs_storage_gb', String(sp.diskGb));
           csLiveState = chosen.state || csLiveState;
+          trackTransition(csLiveState, chosen.pending_operation);
         }
       }
 
-      if (rawUrl && !rawUrl.includes('://')) {
-        localStorage.setItem('pocket_token', rawUrl.replace(/^[#?]?t=/, ''));
-      } else if (rawUrl) {
-        const u = new URL(rawUrl);
-        const tokenMatch = (u.hash || '').match(/t=([^&]+)/) || (u.search || '').match(/t=([^&]+)/);
-        localStorage.setItem('pocket_server_url', u.origin);
-        if (tokenMatch) localStorage.setItem('pocket_token', decodeURIComponent(tokenMatch[1]));
-      }
+      const norm = normalizeServerInput(rawUrl);
+      if (norm.origin) localStorage.setItem('pocket_server_url', norm.origin);
+      if (norm.token) localStorage.setItem('pocket_token', norm.token);
       if (rawTok) localStorage.setItem('pocket_token', rawTok);
+      $('remoteUrlInput').value = getServerBase();
 
       window.PocketNative?.saveConfig?.(getServerBase(), getToken());
       closeConnect();
@@ -580,6 +812,7 @@
   $('clearRemoteUrlBtn').addEventListener('click', async () => {
     localStorage.removeItem('pocket_server_url');
     $('remoteUrlInput').value = '';
+    csServerReachable = false;
     closeConnect();
     await refreshStatus();
   });
@@ -592,8 +825,9 @@
   });
 
   $('retryConnBtn').addEventListener('click', async () => {
-    $('pausedBanner').classList.add('hidden');
-    await refreshCodespaceState(true);
+    csLastErrorMsg = null;
+    hideBanner();
+    await refreshCodespaceState(false);
     await refreshStatus();
     await loadSessions();
   });
@@ -603,13 +837,15 @@
     try {
       const s = await apiFetch('/api/status');
       state.status = s;
-      $('pausedBanner').classList.add('hidden');
+      csServerReachable = true;
+      hideBanner();
       const online = Boolean(s.connected);
       $('statusDot').className = `status-dot ${online ? 'online' : 'offline'}`;
       $('hostSubtitle').textContent = online ? `${s.cpus}c·${Math.round(s.mem.total / 1073741824)}GB · ${s.host}` : 'Not connected';
       $('connectBtn').textContent = online ? 'Settings' : 'Connect';
 
       if (online) {
+        if (STOPPING_STATES.has(csLiveState)) renderCsBar();
         const pct = s.disk.total ? Math.round((s.disk.used / s.disk.total) * 100) : 0;
         const diskStr = `${(s.disk.used / 1073741824).toFixed(1)}/${(s.disk.total / 1073741824).toFixed(1)} GB`;
         const cs = s.codespaces || {};
@@ -631,10 +867,11 @@
         $('diskMeterFill').className = `progress-fill ${s.diskLevel !== 'ok' ? s.diskLevel : ''}`;
         $('statAgy').textContent = s.agyInstalled ? (s.agyVersion || 'Installed') : 'Missing';
         $('statFfmpeg').textContent = `${s.ffmpegInstalled ? 'ffmpeg OK' : 'no ffmpeg'} · ${s.whisperInstalled ? 'whisper OK' : 'no whisper'}`;
-        $('statVersion').textContent = `v${s.version || '0.1.0-cs'}`;
+        $('statVersion').textContent = `v${s.version || '0.1.1-cs'}`;
         if (s.activeJobs > 0) startJobPolling();
       }
     } catch (err) {
+      csServerReachable = false;
       $('statusDot').className = 'status-dot offline';
       const msg = String(err.message || '');
       if (/unauthorized/i.test(msg) || err.status === 401) {
@@ -642,16 +879,18 @@
         if (!getToken()) openConnect();
       } else if (csCfg.getPat() && csCfg.getName() && csLiveState === 'Shutdown') {
         $('hostSubtitle').textContent = 'Codespace stopped';
-        $('pausedBannerText').textContent = `${csCfg.getDisplay()} is stopped — tap Start Now to wake it.`;
-        $('bannerStartBtn')?.classList.remove('hidden');
-        $('pausedBanner').classList.remove('hidden');
+        showStuckBanner(`${csCfg.getDisplay()} is stopped — tap Start Now to wake it.`, { showStart: true, showGh: false });
+      } else if (csCfg.getPat() && csCfg.getName() && isCsStuckShuttingDown()) {
+        $('hostSubtitle').textContent = 'Codespace stuck stopping';
+        renderCsBar();
+      } else if (csCfg.getPat() && csCfg.getName() && STOPPING_STATES.has(csLiveState)) {
+        $('hostSubtitle').textContent = 'Stopping codespace…';
       } else if (!getServerBase() && location.hostname === 'localhost') {
         $('hostSubtitle').textContent = 'Tap Connect to set up';
       } else {
         $('hostSubtitle').textContent = 'Offline — check Start & Tailscale';
-        if (getServerBase()) {
-          $('pausedBannerText').textContent = 'Cannot reach server — ensure codespace is started and Tailscale is ON.';
-          $('pausedBanner').classList.remove('hidden');
+        if (getServerBase() && !csBusy) {
+          showStuckBanner('Cannot reach server — ensure codespace is started and Tailscale is ON.', { showStart: false, showGh: Boolean(csCfg.getPat()) });
         }
       }
     }
@@ -1595,6 +1834,7 @@
 
   // Instantly reattach to persistent tmux session when returning from Chrome (Google sign-in!)
   const resumeTerminalIfNeeded = () => {
+    if (!csBusy) refreshCodespaceState(true);
     refreshStatus();
     if ($('tab-terminal').classList.contains('active') && (!state.termWs || state.termWs.readyState > 1)) {
       setTimeout(() => connectTerminal(), 250);
@@ -1735,7 +1975,7 @@
   renderCsBar();
   (async () => {
     const cs = await refreshCodespaceState(true);
-    if (cs && cs.state === 'Shutdown' && csCfg.getAutoStart()) {
+    if (cs && cs.state === 'Shutdown' && csCfg.getAutoStart() && sessionStorage.getItem('cs_user_stopped') !== '1') {
       await startSelectedCodespace({ auto: true });
       return;
     }
